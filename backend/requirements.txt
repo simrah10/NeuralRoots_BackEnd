@@ -1,0 +1,10 @@
+flask>=3.0.0
+flask-cors>=4.0.0
+python-dotenv>=1.0.1
+pymongo>=4.10.0
+dnspython>=2.6.0
+google-genai>=1.0.0
+pandas>=2.2.0
+gunicorn>=23.0.0
+pytest>=8.0.0
+mongomock>=4.2.0

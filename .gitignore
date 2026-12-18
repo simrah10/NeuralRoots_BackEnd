@@ -1,0 +1,28 @@
+# Environment & secrets
+.env
+backend/.env
+*.env.local
+*.env.*.local
+
+# Python virtual environments & cache
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local databases, logs & temporary files
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
+*.bak
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
