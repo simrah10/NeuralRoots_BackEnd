@@ -1,6 +1,7 @@
 """MongoDB Atlas connection pool, collection indexes, and seed data management."""
 
 import logging
+import re
 import threading
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -290,21 +291,49 @@ SEED_MARKETS = [
 _client_lock = threading.Lock()
 _mongo_client: Optional[MongoClient] = None
 _override_db: Optional[Database] = None
+_connection_logged = False
+_URI_CREDENTIAL_PATTERN = re.compile(r"mongodb(?:\+srv)?://[^\s'\",]+", re.IGNORECASE)
+
+
+def _sanitize_error_detail(exc: Exception) -> str:
+    """Return error type and sanitized message with any MongoDB URI/credentials redacted."""
+    msg = _URI_CREDENTIAL_PATTERN.sub("mongodb://***", str(exc))
+    if Config.MONGODB_URI:
+        msg = msg.replace(Config.MONGODB_URI, "mongodb://***")
+    # Truncate overly verbose PyMongo topology dumps
+    msg = msg.splitlines()[0][:240] if msg else ""
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def _log_connection_success(db_name: str) -> None:
+    """Log MongoDB Atlas connection confirmation once per process/reset."""
+    global _connection_logged
+    with _client_lock:
+        if _connection_logged:
+            return
+        _connection_logged = True
+    logger.info(
+        "MongoDB Atlas connection successful | Database: %s | Provider: mongodb_atlas",
+        db_name,
+    )
 
 
 def set_db_override(db: Optional[Database]) -> None:
-    """Inject a database instance (e.g. mongomock in tests) and reset client."""
-    global _override_db
+    """Inject a database instance (e.g. mongomock in tests) and reset connection log flag."""
+    global _override_db, _connection_logged
     _override_db = db
+    with _client_lock:
+        _connection_logged = False
 
 
 def reset_client() -> None:
     """Close and clear the cached MongoClient."""
-    global _mongo_client
+    global _mongo_client, _connection_logged
     with _client_lock:
         if _mongo_client is not None:
             _mongo_client.close()
             _mongo_client = None
+        _connection_logged = False
 
 
 def get_client() -> MongoClient:
@@ -319,6 +348,7 @@ def get_client() -> MongoClient:
 
         uri = Config.MONGODB_URI
         if not uri:
+            logger.error("MongoDB Atlas connection failed | MONGODB_URI is not configured")
             raise DatabaseConnectionError(
                 "MONGODB_URI is not configured. Please set it in backend/.env."
             )
@@ -331,7 +361,11 @@ def get_client() -> MongoClient:
             )
             return _mongo_client
         except Exception as exc:
-            logger.error("Failed to initialize MongoClient: %s", type(exc).__name__)
+            logger.error(
+                "MongoDB Atlas connection failed | Database: %s | Error: %s",
+                Config.MONGODB_DATABASE,
+                _sanitize_error_detail(exc),
+            )
             raise DatabaseConnectionError() from exc
 
 
@@ -348,8 +382,16 @@ def ping_db() -> bool:
     try:
         db = get_db()
         db.command("ping")
+        _log_connection_success(db.name)
         return True
-    except Exception:
+    except DatabaseConnectionError:
+        return False
+    except Exception as exc:
+        logger.error(
+            "MongoDB Atlas ping failed | Database: %s | Error: %s",
+            Config.MONGODB_DATABASE,
+            _sanitize_error_detail(exc),
+        )
         return False
 
 
@@ -379,9 +421,11 @@ def serialize_doc(doc: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
 
 
 def init_db(db: Optional[Database] = None) -> None:
-    """Create indexes across all 7 collections and seed default crops & markets."""
+    """Verify connection via ping, create indexes across all 7 collections, and seed defaults."""
     try:
         target_db = db if db is not None else get_db()
+        target_db.command("ping")
+        _log_connection_success(target_db.name)
 
         # Indexes for all 7 collections
         target_db["farmers"].create_index([("createdAt", DESCENDING)])
@@ -403,7 +447,11 @@ def init_db(db: Optional[Database] = None) -> None:
         _seed_crops(target_db)
         _seed_markets(target_db)
     except PyMongoError as exc:
-        logger.error("MongoDB initialization error: %s", type(exc).__name__)
+        logger.error(
+            "MongoDB Atlas initialization failed | Database: %s | Error: %s",
+            Config.MONGODB_DATABASE,
+            _sanitize_error_detail(exc),
+        )
         raise DatabaseConnectionError("Could not initialize MongoDB collections.") from exc
 
 

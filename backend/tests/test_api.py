@@ -241,6 +241,35 @@ def test_gemini_typed_chat_persists_to_chat_history(client, monkeypatch):
     assert "summary" in analyze_res.get_json()["data"]["analysis"]
 
 
+def test_mongodb_connection_logging_once_without_credentials(caplog, monkeypatch):
+    import logging
+    from database.db import _sanitize_error_detail, set_db_override, init_db
+
+    mongo_client = mongomock.MongoClient()
+    db = mongo_client["NeuralRoots"]
+    set_db_override(db)
+    with caplog.at_level(logging.INFO, logger="database.db"):
+        init_db(db)
+        # Calling ping/init again should not repeat the connection success log
+        init_db(db)
+        assert db.command("ping")["ok"] == 1.0
+
+    success_logs = [
+        r.getMessage() for r in caplog.records
+        if "MongoDB Atlas connection successful" in r.getMessage()
+    ]
+    assert len(success_logs) == 1
+    assert "Database: NeuralRoots" in success_logs[0]
+    assert "mongodb_atlas" in success_logs[0]
+
+    secret_exc = RuntimeError("auth failed on mongodb+srv://admin:supersecret@cluster.mongodb.net/NeuralRoots")
+    sanitized = _sanitize_error_detail(secret_exc)
+    assert "supersecret" not in sanitized
+    assert "admin" not in sanitized
+    assert "mongodb://***" in sanitized
+    set_db_override(None)
+
+
 def test_voice_input_mocked_persists_chat_history_and_validates_audio(client, monkeypatch):
     test_client, db = client
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "test-fake-key")

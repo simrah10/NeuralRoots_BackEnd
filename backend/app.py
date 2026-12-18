@@ -2,6 +2,7 @@
 
 import logging
 import re
+import sys
 import time
 from collections import defaultdict, deque
 
@@ -19,6 +20,12 @@ from routes.voice_routes import voice_bp
 from services.gemini_service import is_gemini_configured
 from utils.formatters import api_error, api_success
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(levelname)s] %(message)s",
+    stream=sys.stdout,
+    force=False,
+)
 logger = logging.getLogger(__name__)
 
 
