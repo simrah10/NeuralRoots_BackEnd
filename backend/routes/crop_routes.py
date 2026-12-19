@@ -4,6 +4,7 @@ from flask import Blueprint, request
 
 from services.calculation_service import QUALITY_GRADES, STORAGE_OPTIONS, evaluate_sell_decision
 from services.mandi_service import get_mandi_commodities
+from services.market_price_service import resolve_market_price
 from services.market_service import (
     compare_markets_and_summarize,
     create_crop,
@@ -21,10 +22,27 @@ crop_bp = Blueprint("crops", __name__)
 @crop_bp.route("/api/crops", methods=["GET"])
 def list_crops():
     crops = get_all_crops()
+    for crop in crops:
+        if not isinstance(crop.get("referencePricePerQuintal"), (int, float)) or crop["referencePricePerQuintal"] <= 0:
+            fallback = resolve_market_price(crop=crop.get("id") or crop.get("name"), include_demo_fallback=True)
+            if fallback:
+                crop["referencePricePerQuintal"] = fallback["pricePerQuintal"]
+                crop["priceType"] = fallback["priceType"]
+                crop["isDemoFallback"] = fallback["isDemoFallback"]
+                crop["priceSource"] = fallback["priceSource"]
     mandi_info = get_mandi_commodities()
+    commodities = mandi_info.get("commodities", [])
+    for comm in commodities:
+        if not isinstance(comm.get("latestModalPrice"), (int, float)) or comm["latestModalPrice"] <= 0:
+            fallback = resolve_market_price(crop=comm.get("cropId") or comm.get("commodityNormalized"), include_demo_fallback=True)
+            if fallback:
+                comm["demoPricePerQuintal"] = fallback["pricePerQuintal"]
+                comm["priceType"] = fallback["priceType"]
+                comm["isDemoFallback"] = fallback["isDemoFallback"]
+                comm["priceSource"] = fallback["priceSource"]
     return api_success({
         "crops": crops,
-        "mandiCommodities": mandi_info.get("commodities", []),
+        "mandiCommodities": commodities,
         "mandiMetadata": mandi_info.get("metadata"),
         "qualityGrades": QUALITY_GRADES,
         "storageOptions": STORAGE_OPTIONS,

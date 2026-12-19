@@ -3,6 +3,7 @@
 from flask import Blueprint, request
 
 from services.mandi_service import get_mandi_summary
+from services.market_price_service import resolve_market_price
 from services.market_service import (
     compare_markets_and_summarize,
     get_all_markets,
@@ -107,3 +108,50 @@ def get_history_detail(history_id: str):
     if not entry:
         return api_error("Comparison history record not found.", 404)
     return api_success({"entry": entry})
+
+
+@market_bp.route("/api/market-prices/resolve", methods=["GET"])
+def resolve_single_market_price():
+    crop = request.args.get("crop") or request.args.get("commodity") or request.args.get("cropId")
+    if not crop or not crop.strip():
+        return api_error("Query parameter 'crop' (or 'commodity'/'cropId') is required.", 400)
+
+    include_demo_fallback = request.args.get("includeDemoFallback", "true").strip().lower() not in ("0", "false", "no")
+    resolved = resolve_market_price(
+        crop=crop,
+        variety=request.args.get("variety"),
+        state=request.args.get("state"),
+        district=request.args.get("district"),
+        market=request.args.get("market"),
+        include_demo_fallback=include_demo_fallback,
+    )
+    if not resolved:
+        return api_error("No actual market price found for the given query.", 404, details={"isActualPrice": False})
+    return api_success({"price": resolved})
+
+
+@market_bp.route("/api/market-prices/batch", methods=["POST"])
+def resolve_batch_market_prices():
+    payload = request.get_json(silent=True) or {}
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return api_error("Payload 'items' must be a list of market price queries.", 400)
+    include_demo_fallback = payload.get("includeDemoFallback", True) is not False
+
+    results = []
+    for item in items[:100]:
+        if not isinstance(item, dict) or not str(item.get("crop") or item.get("cropId") or "").strip():
+            continue
+        crop_val = item.get("crop") or item.get("commodity") or item.get("cropId")
+        resolved = resolve_market_price(
+            crop=crop_val,
+            variety=item.get("variety"),
+            state=item.get("state"),
+            district=item.get("district"),
+            market=item.get("market"),
+            include_demo_fallback=include_demo_fallback,
+        )
+        if resolved:
+            results.append(resolved)
+
+    return api_success({"prices": results, "count": len(results)})

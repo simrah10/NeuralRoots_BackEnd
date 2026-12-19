@@ -40,12 +40,14 @@ def mandi_directory():
     district = request.args.get("district")
     crop = request.args.get("crop") or request.args.get("commodity") or request.args.get("cropId")
     include_unmapped = request.args.get("includeUnmapped", "true").strip().lower() not in ("0", "false", "no")
+    include_demo_fallback = _parse_bool(request.args.get("includeDemoFallback"))
     return api_success(
         get_unified_mandi_directory(
             state=state,
             district=district,
             crop=crop,
             include_unmapped=include_unmapped,
+            include_demo_fallback=include_demo_fallback,
         )
     )
 
@@ -240,6 +242,7 @@ def mandi_latest_price():
     district = request.args.get("district")
     variety = request.args.get("variety")
     grade = request.args.get("grade")
+    include_demo_fallback = _parse_bool(request.args.get("includeDemoFallback"))
 
     if not crop or not crop.strip():
         return api_error("Query parameter 'crop' (or 'commodity'/'cropId') is required.", 400)
@@ -252,6 +255,7 @@ def mandi_latest_price():
             district=district,
             variety=variety,
             grade=grade,
+            include_demo_fallback=include_demo_fallback,
         )
     except ValueError as exc:
         return api_error(str(exc), 400)

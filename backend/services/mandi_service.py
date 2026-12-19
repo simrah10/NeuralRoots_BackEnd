@@ -23,6 +23,11 @@ from services.mandi_directory import (
     make_mandi_match_key,
     normalize_mandi_key,
 )
+from services.market_price_service import (
+    DEMO_TOOLTIP_TEXT,
+    generate_deterministic_demo_price,
+    resolve_market_price,
+)
 from services.mandi_import_service import (
     COLLECTION_NAME,
     DEFAULT_DATA_SOURCE,
@@ -752,6 +757,7 @@ def get_latest_mandi_price(
     district: Optional[str] = None,
     variety: Optional[str] = None,
     grade: Optional[str] = None,
+    include_demo_fallback: bool = False,
     db=None,
 ) -> Optional[dict[str, Any]]:
     """Fetch the latest available actual mandi price record(s) for a crop and optional market."""
@@ -776,7 +782,36 @@ def get_latest_mandi_price(
         col = target_db[COLLECTION_NAME]
         latest_doc = col.find_one(query, sort=[("arrivalDate", DESCENDING), ("updatedAt", DESCENDING)])
         if not latest_doc:
-            return None
+            if not include_demo_fallback:
+                return None
+            demo = resolve_market_price(
+                crop=crop,
+                variety=variety,
+                state=state,
+                district=district,
+                market=market,
+                include_demo_fallback=True,
+                db=target_db,
+            )
+            if not demo:
+                return None
+            return {
+                "price": demo,
+                "allMatchingVarieties": [demo],
+                "lastUpdatedDate": None,
+                "lastImportedAt": None,
+                "dataSource": demo["priceSource"],
+                "dataSourceLabel": demo["source"],
+                "priceUnit": PRICE_UNIT,
+                "priceType": "DEMO",
+                "isActualPrice": False,
+                "isDemoFallback": True,
+                "isDemoPrice": True,
+                "isHistorical": False,
+                "priceFreshnessLabel": DEMO_TOOLTIP_TEXT,
+                "generatedAt": demo["generatedAt"],
+                "disclaimer": demo["disclaimer"],
+            }
 
         latest_date = latest_doc["arrivalDate"]
         same_date_docs = list(col.find({"$and": [*clauses, {"arrivalDate": latest_date}]}))
@@ -791,7 +826,10 @@ def get_latest_mandi_price(
             "dataSource": primary_serialized["dataSource"],
             "dataSourceLabel": primary_serialized["dataSourceLabel"],
             "priceUnit": PRICE_UNIT,
+            "priceType": "REAL",
             "isActualPrice": True,
+            "isDemoFallback": False,
+            "isDemoPrice": False,
             "isHistorical": primary_serialized["isHistorical"],
             "priceFreshnessLabel": primary_serialized["priceFreshnessLabel"],
         }
@@ -1322,7 +1360,16 @@ def build_mapped_demo_markets(
         mkey = make_mandi_match_key(entry["state"], entry["district"], entry["market"])
         if mkey in excluded:
             continue
-        demo_price = compute_deterministic_demo_price(entry, crop_id, ref_price, typical_range)
+        demo_obj = generate_deterministic_demo_price(
+            crop=crop_id,
+            variety=crop_input.get("variety"),
+            state=entry["state"],
+            district=entry["district"],
+            market=entry["market"],
+            reference_price=ref_price,
+            typical_range=typical_range,
+        )
+        demo_price = demo_obj["pricePerQuintal"]
         loading_per_q, fee_rate = compute_demo_cost_meta(entry)
         st_slug = "ts" if entry["state"] == "Telangana" else "ap"
         slug = normalize_mandi_key(entry["market"]).replace(" ", "-")
@@ -1364,9 +1411,11 @@ def build_mapped_demo_markets(
             "priceDateDisplay": None,
             "isToday": False,
             "isHistorical": False,
-            "priceFreshnessLabel": DEMO_PRICE_DISCLAIMER,
-            "dataSource": "demo_deterministic",
-            "dataSourceLabel": "Deterministic Demo Fallback",
+            "priceFreshnessLabel": DEMO_TOOLTIP_TEXT,
+            "dataSource": demo_obj["priceSource"],
+            "dataSourceLabel": demo_obj["source"],
+            "generatedAt": demo_obj["generatedAt"],
+            "disclaimer": demo_obj["disclaimer"],
             "costSource": "demo_estimates_no_distance",
             "latitude": entry["latitude"],
             "longitude": entry["longitude"],
@@ -1386,6 +1435,7 @@ def get_unified_mandi_directory(
     district: Optional[str] = None,
     crop: Optional[str] = None,
     include_unmapped: bool = True,
+    include_demo_fallback: bool = False,
     db=None,
 ) -> dict[str, Any]:
     """Return unified directory merging the 23 verified mapped yards, 9 unmapped AP yards, and DB records."""
@@ -1421,30 +1471,61 @@ def get_unified_mandi_directory(
 
         for entry in base_entries:
             key = entry["mandiKey"]
+            demo_fields: dict[str, Any] = {}
+            if include_demo_fallback:
+                demo_obj = generate_deterministic_demo_price(
+                    crop=crop or "wheat",
+                    state=entry.get("state"),
+                    district=entry.get("district"),
+                    market=entry.get("market"),
+                )
+                demo_fields = {
+                    "commodity": demo_obj["crop"],
+                    "commodityNormalized": demo_obj["crop"],
+                    "pricePerQuintal": demo_obj["pricePerQuintal"],
+                    "priceType": "DEMO",
+                    "isDemoPrice": True,
+                    "isDemoFallback": True,
+                    "priceSource": demo_obj["priceSource"],
+                    "source": demo_obj["source"],
+                    "dataSource": demo_obj["priceSource"],
+                    "dataSourceLabel": demo_obj["source"],
+                    "priceFreshnessLabel": DEMO_TOOLTIP_TEXT,
+                    "generatedAt": demo_obj["generatedAt"],
+                    "disclaimer": demo_obj["disclaimer"],
+                }
             result_map[key] = {
                 **entry,
                 "marketId": make_mandi_id(entry["state"], entry["district"], entry["market"]),
-                "commodity": None,
-                "commodityNormalized": None,
+                "commodity": demo_fields.get("commodity"),
+                "commodityNormalized": demo_fields.get("commodityNormalized"),
                 "variety": None,
                 "grade": None,
                 "minPrice": None,
                 "maxPrice": None,
                 "modalPrice": None,
-                "pricePerQuintal": None,
+                "pricePerQuintal": demo_fields.get("pricePerQuintal"),
                 "priceUnit": PRICE_UNIT,
                 "priceDate": None,
                 "priceDateDisplay": None,
                 "distanceKm": None,
                 "isToday": False,
                 "isHistorical": False,
-                "priceFreshnessLabel": "Directory entry — no actual price reported for this selection",
-                "dataSource": "directory",
-                "dataSourceLabel": "Verified Mandi Directory",
+                "priceFreshnessLabel": demo_fields.get(
+                    "priceFreshnessLabel",
+                    "Directory entry — no actual price reported for this selection",
+                ),
+                "dataSource": demo_fields.get("dataSource", "directory"),
+                "dataSourceLabel": demo_fields.get("dataSourceLabel", "Verified Mandi Directory"),
                 "availableCommodities": [],
                 "priceRecordCount": 0,
-                "priceType": "directory",
-                "isDemoPrice": False,
+                "priceType": demo_fields.get("priceType", "directory"),
+                "isDemoPrice": demo_fields.get("isDemoPrice", False),
+                "isDemoFallback": demo_fields.get("isDemoFallback", False),
+                "priceSource": demo_fields.get("priceSource"),
+                "source": demo_fields.get("source"),
+                "generatedAt": demo_fields.get("generatedAt"),
+                "disclaimer": demo_fields.get("disclaimer"),
             }
 
         for key, docs in by_mandi.items():
