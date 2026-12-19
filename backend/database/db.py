@@ -420,14 +420,53 @@ def serialize_doc(doc: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     return out
 
 
+def ensure_mandi_indexes(target_db: Database) -> None:
+    """Create idempotent unique and query indexes on the 'mandi_prices' collection."""
+    mandi_col = target_db["mandi_prices"]
+    # Prevent duplicate records across repeated imports of the same AGMARKNET data
+    mandi_col.create_index(
+        [
+            ("stateKey", ASCENDING),
+            ("districtKey", ASCENDING),
+            ("marketKey", ASCENDING),
+            ("commodityKey", ASCENDING),
+            ("varietyKey", ASCENDING),
+            ("gradeKey", ASCENDING),
+            ("arrivalDate", ASCENDING),
+        ],
+        unique=True,
+        name="uniq_mandi_price_record",
+    )
+    mandi_col.create_index(
+        [("cropId", ASCENDING), ("stateKey", ASCENDING), ("districtKey", ASCENDING), ("arrivalDate", DESCENDING)],
+        name="idx_mandi_crop_location_date",
+    )
+    mandi_col.create_index(
+        [("commodityKey", ASCENDING), ("arrivalDate", DESCENDING)],
+        name="idx_mandi_commodity_date",
+    )
+    mandi_col.create_index(
+        [("commodityKey", ASCENDING), ("marketKey", ASCENDING), ("arrivalDate", DESCENDING)],
+        name="idx_mandi_commodity_market_date",
+    )
+    mandi_col.create_index(
+        [("stateKey", ASCENDING), ("districtKey", ASCENDING), ("marketKey", ASCENDING)],
+        name="idx_mandi_state_district_market",
+    )
+    mandi_col.create_index(
+        [("arrivalDate", DESCENDING), ("importedAt", DESCENDING)],
+        name="idx_mandi_arrival_date_desc",
+    )
+
+
 def init_db(db: Optional[Database] = None) -> None:
-    """Verify connection via ping, create indexes across all 7 collections, and seed defaults."""
+    """Verify connection via ping, create indexes across all collections, and seed defaults."""
     try:
         target_db = db if db is not None else get_db()
         target_db.command("ping")
         _log_connection_success(target_db.name)
 
-        # Indexes for all 7 collections
+        # Indexes for all collections (7 existing + mandi_prices)
         target_db["farmers"].create_index([("createdAt", DESCENDING)])
 
         # Crops stores both reference crop metadata (with id) and farmer crop submissions
@@ -443,6 +482,8 @@ def init_db(db: Optional[Database] = None) -> None:
         target_db["simulations"].create_index([("createdAt", DESCENDING)])
         target_db["chat_history"].create_index([("createdAt", DESCENDING)])
         target_db["comparison_history"].create_index([("createdAt", DESCENDING)])
+
+        ensure_mandi_indexes(target_db)
 
         _seed_crops(target_db)
         _seed_markets(target_db)

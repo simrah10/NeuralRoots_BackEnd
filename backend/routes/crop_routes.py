@@ -8,10 +8,11 @@ from services.market_service import (
     create_crop,
     get_all_crops,
     get_crop_by_id,
+    get_valid_crop_ids,
     save_crop_submission,
 )
 from utils.formatters import api_error, api_success
-from utils.validators import validate_crop_submission, validate_new_crop
+from utils.validators import validate_cost_params, validate_crop_submission, validate_new_crop
 
 crop_bp = Blueprint("crops", __name__)
 
@@ -51,33 +52,66 @@ def add_crop():
 
 @crop_bp.route("/api/crops/details", methods=["POST"])
 def submit_crop_details():
-    payload = request.get_json(silent=True)
-    valid_ids = {c["id"] for c in get_all_crops()}
+    payload = request.get_json(silent=True) or {}
+    valid_ids = get_valid_crop_ids()
     errors = validate_crop_submission(payload, valid_crop_ids=valid_ids)
+    cost_params, cost_errors = validate_cost_params(payload.get("costParams"))
+    errors.update(cost_errors)
     if errors:
         return api_error("Please fix the highlighted crop details.", 400, details=errors)
 
     language = str(payload.get("language") or "en")
     sort_by = str(payload.get("preferredSort") or "netProceeds")
+    use_mandi_data = payload.get("useMandiData", True) is not False
+    include_all_locations = bool(payload.get("includeAllLocations", False))
+    include_demo_fallback = payload.get("includeDemoFallback", True) is not False
+
+    try:
+        comparison = compare_markets_and_summarize(
+            payload,
+            wait_days=0,
+            save_history=False,
+            use_mandi_data=use_mandi_data,
+            include_all_locations=include_all_locations,
+            include_demo_fallback=include_demo_fallback,
+            state=payload.get("state"),
+            district=payload.get("district"),
+            market=payload.get("market"),
+            variety=payload.get("variety"),
+            grade=payload.get("grade"),
+            arrival_date=payload.get("date") or payload.get("arrivalDate"),
+            cost_params=cost_params,
+        )
+    except ValueError as exc:
+        return api_error(str(exc), 400)
 
     submission_id = save_crop_submission(payload, language=language, preferred_sort=sort_by)
 
-    comparison = compare_markets_and_summarize(payload, wait_days=0, save_history=False)
     best = comparison["bestMarket"]
     decision = evaluate_sell_decision(best, comparison["crop"], payload) if best else None
     rec_label = (
         f"Wait {decision['recommendedDays']} days (Est.)"
         if decision and decision["action"] == "wait"
-        else "Sell Now"
+        else ("Sell Now" if best else "No Matching Data")
     )
 
     saved = compare_markets_and_summarize(
         payload,
         wait_days=0,
         sort_by=sort_by,
-        save_history=True,
+        save_history=bool(best),
         submission_id=submission_id,
         recommendation_label=rec_label,
+        use_mandi_data=use_mandi_data,
+        include_all_locations=include_all_locations,
+        include_demo_fallback=include_demo_fallback,
+        state=payload.get("state"),
+        district=payload.get("district"),
+        market=payload.get("market"),
+        variety=payload.get("variety"),
+        grade=payload.get("grade"),
+        arrival_date=payload.get("date") or payload.get("arrivalDate"),
+        cost_params=cost_params,
     )
 
     return api_success(
@@ -90,6 +124,7 @@ def submit_crop_details():
             "runnerUpMarket": saved["runnerUpMarket"],
             "decision": decision,
             "summary": saved["summary"],
+            "dataSourceInfo": saved.get("dataSourceInfo"),
         },
         message="Crop details saved and markets compared.",
         status=201,

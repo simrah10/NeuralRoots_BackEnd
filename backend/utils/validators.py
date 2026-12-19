@@ -145,6 +145,63 @@ def validate_simulation_payload(data: dict[str, Any]) -> dict[str, str]:
     return errors
 
 
+def validate_cost_params(raw: Any) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    """Validate optional farmer-supplied cost overrides for mandi comparisons."""
+    if raw is None:
+        return None, {}
+    if not isinstance(raw, dict):
+        return None, {"costParams": "costParams must be a JSON object."}
+
+    numeric_fields = (
+        "distanceKm",
+        "transportBaseFee",
+        "transportPerKmPerQuintal",
+        "transportCost",
+        "loadingPerQuintal",
+        "unloadingPerQuintal",
+        "storageCost",
+        "marketFeeRate",
+        "otherCosts",
+    )
+    cleaned: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+
+    for field in numeric_fields:
+        if field not in raw or raw[field] is None or raw[field] == "":
+            continue
+        try:
+            val = float(raw[field])
+        except (TypeError, ValueError):
+            errors[f"costParams.{field}"] = f"{field} must be a valid non-negative number."
+            continue
+        if val < 0:
+            errors[f"costParams.{field}"] = f"{field} cannot be negative."
+            continue
+        if field == "marketFeeRate" and val > 0.5:
+            errors["costParams.marketFeeRate"] = "marketFeeRate must be between 0 and 0.5 (e.g. 0.02 for 2%)."
+            continue
+        cleaned[field] = val
+
+    if "marketDistances" in raw and raw["marketDistances"] is not None:
+        if not isinstance(raw["marketDistances"], dict):
+            errors["costParams.marketDistances"] = "marketDistances must be an object mapping market ID/name to km."
+        else:
+            dists: dict[str, float] = {}
+            for k, v in raw["marketDistances"].items():
+                try:
+                    d = float(v)
+                    if d < 0:
+                        errors[f"costParams.marketDistances.{k}"] = "Distance cannot be negative."
+                    else:
+                        dists[str(k)] = d
+                except (TypeError, ValueError):
+                    errors[f"costParams.marketDistances.{k}"] = "Distance must be a valid number."
+            if dists:
+                cleaned["marketDistances"] = dists
+
+    return (cleaned if not errors else None), errors
+
+
 def normalize_mime_type(mime_type: str | None) -> str:
     """Strip codec parameters (e.g., 'audio/webm;codecs=opus' -> 'audio/webm')."""
     if not mime_type:

@@ -16,6 +16,16 @@ from database.db import (
     serialize_doc,
 )
 from services.calculation_service import compare_all_markets
+from services.mandi_service import (
+    DEFAULT_DATA_SOURCE,
+    DEFAULT_DATA_SOURCE_LABEL,
+    PRICE_UNIT,
+    build_crop_profile_from_mandi,
+    build_freshness_info,
+    compare_mandi_markets,
+    find_matching_mandi_markets,
+    get_mandi_crop_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +45,16 @@ def get_all_crops(db=None) -> list[dict[str, Any]]:
     except PyMongoError as exc:
         logger.error("MongoDB error in get_all_crops: %s", type(exc).__name__)
         raise DatabaseConnectionError() from exc
+
+
+def get_valid_crop_ids(db=None) -> set[str]:
+    """Return all valid crop IDs from reference crops plus imported mandi commodities."""
+    ref_ids = {c["id"] for c in get_all_crops(db=db)}
+    try:
+        mandi_ids = get_mandi_crop_ids(db=db)
+    except DatabaseConnectionError:
+        mandi_ids = set()
+    return ref_ids | mandi_ids
 
 
 def get_crop_by_id(crop_id: str, db=None) -> Optional[dict[str, Any]]:
@@ -176,23 +196,254 @@ def compare_markets_and_summarize(
     save_history: bool = False,
     submission_id: Optional[str] = None,
     recommendation_label: str = "Sell Now",
+    use_mandi_data: bool = True,
+    include_all_locations: bool = False,
+    include_demo_fallback: bool = True,
+    state: Optional[str] = None,
+    district: Optional[str] = None,
+    market: Optional[str] = None,
+    variety: Optional[str] = None,
+    grade: Optional[str] = None,
+    arrival_date: Optional[str] = None,
+    cost_params: Optional[dict[str, Any]] = None,
     db=None,
 ) -> dict[str, Any]:
-    """Run market comparison and compute Pandas summary metrics."""
-    crop = get_crop_by_id(crop_input["cropId"], db=db)
-    if not crop:
-        raise ValueError(f"Unknown crop '{crop_input['cropId']}'")
+    """Run market comparison grounded in actual AGMARKNET mandi data with honest demo fallback."""
+    crop_id = str(crop_input["cropId"]).strip()
+    crop = get_crop_by_id(crop_id, db=db)
 
-    all_markets = get_all_markets(None, db=db)
-    all_ranked = compare_all_markets(
-        all_markets, crop, crop_input, wait_days=wait_days, sort_by="netProceeds", market_type="All"
-    )
+    match: Optional[dict[str, Any]] = None
+    if use_mandi_data:
+        match = find_matching_mandi_markets(
+            crop_id=crop_id,
+            location=str(crop_input.get("location") or ""),
+            quality_grade=str(crop_input.get("qualityGrade") or "B"),
+            state=state or crop_input.get("state"),
+            district=district or crop_input.get("district"),
+            market=market or crop_input.get("market"),
+            variety=variety or crop_input.get("variety"),
+            grade=grade or crop_input.get("grade"),
+            arrival_date=arrival_date or crop_input.get("arrivalDate"),
+            include_all_locations=include_all_locations,
+            cost_params=cost_params,
+            db=db,
+        )
+
+    if match and match["matched"]:
+        records_used = match["recordsUsed"]
+        if crop is None:
+            crop = build_crop_profile_from_mandi(crop_id, records_used)
+        else:
+            distinct_dates = sorted({r["arrivalDate"] for r in records_used if r.get("arrivalDate")})
+            modal_prices = [
+                float(r["modalPrice"]) for r in records_used if isinstance(r.get("modalPrice"), (int, float)) and r["modalPrice"] > 0
+            ]
+            crop = {
+                **crop,
+                "referencePricePerQuintal": round(sum(modal_prices) / len(modal_prices)) if modal_prices else crop["referencePricePerQuintal"],
+                "trendBasis": "insufficient_history" if len(distinct_dates) < 2 else "historical_records",
+            }
+
+        all_ranked = compare_mandi_markets(
+            match["markets"],
+            crop,
+            crop_input,
+            wait_days=wait_days,
+            sort_by="netProceeds",
+            market_type="All",
+            cost_params=cost_params,
+        )
+        filtered_sorted = compare_mandi_markets(
+            match["markets"],
+            crop,
+            crop_input,
+            wait_days=wait_days,
+            sort_by=sort_by,
+            market_type=market_type,
+            cost_params=cost_params,
+        )
+
+        meta = match["metadata"]
+        latest_matched_date = max((m["priceDate"] for m in all_ranked if m.get("priceDate")), default=meta.get("latestArrivalDate"))
+        freshness = build_freshness_info(latest_matched_date)
+        data_source_info = {
+            "mode": "agmarknet_mandi",
+            "isActualPrice": True,
+            "isDemoFallback": False,
+            "dataSource": meta.get("dataSource") or DEFAULT_DATA_SOURCE,
+            "dataSourceLabel": meta.get("dataSourceLabel") or DEFAULT_DATA_SOURCE_LABEL,
+            "priceUnit": PRICE_UNIT,
+            "locationMatchLevel": match["locationMatchLevel"],
+            "priceDate": latest_matched_date,
+            "priceDateDisplay": freshness["priceDateDisplay"],
+            "lastUpdatedDate": meta.get("lastUpdatedDate"),
+            "lastImportedAt": meta.get("lastImportedAt"),
+            "isToday": freshness["isToday"],
+            "isHistorical": freshness["isHistorical"],
+            "ageDays": freshness["ageDays"],
+            "priceFreshnessLabel": freshness["priceFreshnessLabel"],
+            "costSource": "farmer_adjusted_estimates" if cost_params else "estimated_defaults",
+            "costNote": (
+                "Mandi prices are actual AGMARKNET CSV figures. Distance, transport, loading, unloading, "
+                "mandi fees, storage, and spoilage are estimated unless overridden."
+            ),
+            "matchedRecords": len(records_used),
+            "matchedMarkets": len(all_ranked),
+            "availableLocationsForCrop": match["availableLocationsForCrop"],
+            "warnings": match["warnings"],
+            "message": (
+                f"Using actual AGMARKNET mandi prices ({freshness['priceDateDisplay']}) matched at "
+                f"{match['locationMatchLevel']} level."
+            ),
+        }
+    else:
+        meta = match["metadata"] if match else None
+        available_locs = match["availableLocationsForCrop"] if match else []
+        match_warnings = match["warnings"] if match else []
+
+        if not crop:
+            if not match or not match["availableLocationsForCrop"]:
+                raise ValueError(f"Unknown crop '{crop_id}'")
+            crop = build_crop_profile_from_mandi(crop_id, [{"commodityNormalized": crop_id.replace("-", " ").title()}])
+            return {
+                "comparisonId": None,
+                "crop": crop,
+                "markets": [],
+                "bestMarket": None,
+                "runnerUpMarket": None,
+                "summary": {
+                    "totalMarkets": 0,
+                    "bestNetProceeds": 0,
+                    "lowestNetProceeds": 0,
+                    "averageNetProceeds": 0,
+                    "netSpread": 0,
+                    "highestHeadlinePriceMarket": None,
+                    "nearestMarket": None,
+                },
+                "dataSourceInfo": {
+                    "mode": "no_data",
+                    "isActualPrice": False,
+                    "isDemoFallback": False,
+                    "dataSource": (meta or {}).get("dataSource") or DEFAULT_DATA_SOURCE,
+                    "dataSourceLabel": (meta or {}).get("dataSourceLabel") or DEFAULT_DATA_SOURCE_LABEL,
+                    "priceUnit": PRICE_UNIT,
+                    "locationMatchLevel": "none",
+                    "priceDate": None,
+                    "priceDateDisplay": None,
+                    "lastUpdatedDate": (meta or {}).get("lastUpdatedDate"),
+                    "lastImportedAt": (meta or {}).get("lastImportedAt"),
+                    "isToday": False,
+                    "isHistorical": False,
+                    "ageDays": None,
+                    "priceFreshnessLabel": "No matching mandi price records available",
+                    "costSource": "none",
+                    "matchedRecords": 0,
+                    "matchedMarkets": 0,
+                    "availableLocationsForCrop": available_locs,
+                    "warnings": match_warnings,
+                    "message": (
+                        f"No actual AGMARKNET mandi price records matched '{crop['name']}' in "
+                        f"'{crop_input.get('location', '')}'. Demo prices are not available for this crop."
+                    ),
+                },
+            }
+
+        if not include_demo_fallback:
+            return {
+                "comparisonId": None,
+                "crop": crop,
+                "markets": [],
+                "bestMarket": None,
+                "runnerUpMarket": None,
+                "summary": {
+                    "totalMarkets": 0,
+                    "bestNetProceeds": 0,
+                    "lowestNetProceeds": 0,
+                    "averageNetProceeds": 0,
+                    "netSpread": 0,
+                    "highestHeadlinePriceMarket": None,
+                    "nearestMarket": None,
+                },
+                "dataSourceInfo": {
+                    "mode": "no_data",
+                    "isActualPrice": False,
+                    "isDemoFallback": False,
+                    "dataSource": (meta or {}).get("dataSource") or DEFAULT_DATA_SOURCE,
+                    "dataSourceLabel": (meta or {}).get("dataSourceLabel") or DEFAULT_DATA_SOURCE_LABEL,
+                    "priceUnit": PRICE_UNIT,
+                    "locationMatchLevel": "none",
+                    "priceDate": None,
+                    "priceDateDisplay": None,
+                    "lastUpdatedDate": (meta or {}).get("lastUpdatedDate"),
+                    "lastImportedAt": (meta or {}).get("lastImportedAt"),
+                    "isToday": False,
+                    "isHistorical": False,
+                    "ageDays": None,
+                    "priceFreshnessLabel": "No matching mandi price records available",
+                    "costSource": "none",
+                    "matchedRecords": 0,
+                    "matchedMarkets": 0,
+                    "availableLocationsForCrop": available_locs,
+                    "warnings": match_warnings,
+                    "message": (
+                        f"No actual AGMARKNET mandi price records matched '{crop['name']}' in "
+                        f"'{crop_input.get('location', '')}'."
+                    ),
+                },
+            }
+
+        all_markets = get_all_markets(None, db=db)
+        all_ranked_raw = compare_all_markets(
+            all_markets, crop, crop_input, wait_days=wait_days, sort_by="netProceeds", market_type="All"
+        )
+        filtered_raw = compare_all_markets(
+            all_markets, crop, crop_input, wait_days=wait_days, sort_by=sort_by, market_type=market_type
+        )
+        sample_flags = {
+            "priceSource": "sample",
+            "isActualPrice": False,
+            "isDemoFallback": True,
+            "priceDate": None,
+            "priceDateDisplay": None,
+            "priceUnit": PRICE_UNIT,
+            "priceBasis": "sample_reference",
+            "isToday": False,
+            "isHistorical": False,
+            "priceFreshnessLabel": "Sample Demo Price (not live mandi data)",
+            "costSource": "sample_estimates",
+        }
+        all_ranked = [{**m, **sample_flags} for m in all_ranked_raw]
+        filtered_sorted = [{**m, **sample_flags} for m in filtered_raw]
+
+        data_source_info = {
+            "mode": "demo_fallback",
+            "isActualPrice": False,
+            "isDemoFallback": True,
+            "dataSource": "sample",
+            "dataSourceLabel": "NeuralRoots Sample Demo Data",
+            "priceUnit": PRICE_UNIT,
+            "locationMatchLevel": "none",
+            "priceDate": None,
+            "priceDateDisplay": None,
+            "lastUpdatedDate": (meta or {}).get("lastUpdatedDate"),
+            "lastImportedAt": (meta or {}).get("lastImportedAt"),
+            "isToday": False,
+            "isHistorical": False,
+            "ageDays": None,
+            "priceFreshnessLabel": "Sample Demo Fallback (not actual AGMARKNET mandi prices)",
+            "costSource": "sample_estimates",
+            "matchedRecords": 0,
+            "matchedMarkets": 0,
+            "availableLocationsForCrop": available_locs,
+            "warnings": match_warnings,
+            "message": (
+                "No actual AGMARKNET mandi price records matched your crop and location. "
+                "Showing clearly labelled sample demo estimates."
+            ),
+        }
+
     best_market = all_ranked[0] if all_ranked else None
     runner_up = all_ranked[1] if len(all_ranked) > 1 else None
-
-    filtered_sorted = compare_all_markets(
-        all_markets, crop, crop_input, wait_days=wait_days, sort_by=sort_by, market_type=market_type
-    )
 
     df = pd.DataFrame(all_ranked)
     summary = {
@@ -215,6 +466,7 @@ def compare_markets_and_summarize(
             best_market=best_market,
             recommendation_label=recommendation_label,
             results=all_ranked,
+            data_source_info=data_source_info,
             db=db,
         )
 
@@ -225,6 +477,7 @@ def compare_markets_and_summarize(
         "bestMarket": best_market,
         "runnerUpMarket": runner_up,
         "summary": summary,
+        "dataSourceInfo": data_source_info,
     }
 
 
@@ -236,6 +489,7 @@ def save_comparison_history(
     best_market: dict[str, Any],
     recommendation_label: str,
     results: list[dict[str, Any]],
+    data_source_info: Optional[dict[str, Any]] = None,
     db=None,
 ) -> str:
     now = datetime.now(timezone.utc)
@@ -259,6 +513,7 @@ def save_comparison_history(
         "recommendation": recommendation_label,
         "marketsCompared": [m["id"] for m in results],
         "results": results,
+        "dataSourceInfo": data_source_info,
         "createdAt": now,
     }
 
@@ -323,4 +578,6 @@ def _format_history_doc(doc: dict[str, Any], include_results: bool = False) -> d
     }
     if include_results:
         item["results"] = doc.get("results", [])
+    if doc.get("dataSourceInfo") is not None:
+        item["dataSourceInfo"] = doc["dataSourceInfo"]
     return item

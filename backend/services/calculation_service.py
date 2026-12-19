@@ -226,6 +226,68 @@ def _build_risks(crop: dict[str, Any], storage_type: str, wait_days: int, safe_s
     return risks
 
 
+def calculate_mandi_sell_breakdown(
+    market_entry: dict[str, Any],
+    crop: dict[str, Any],
+    crop_input: dict[str, Any],
+    wait_days: float = 0,
+    override_price_per_quintal: Optional[float] = None,
+) -> dict[str, Any]:
+    """Compute breakdown for an actual AGMARKNET mandi market without applying sample multipliers."""
+    quantity_quintals = max(0.1, to_quintals(crop_input.get("quantity", 0), crop_input.get("unit", "quintals")))
+    wait = max(0.0, float(wait_days or 0))
+    storage_type = crop_input.get("storageAvailability") or "basic"
+
+    base_price = market_entry.get("pricePerQuintal", market_entry.get("referenceModalPrice", 0))
+    price_per_quintal = js_round(override_price_per_quintal if override_price_per_quintal is not None else base_price)
+    gross_revenue = js_round(price_per_quintal * quantity_quintals)
+
+    transport_cost = max(0, js_round(market_entry.get("transportCost", 0)))
+    loading_cost = max(0, js_round(market_entry.get("loadingCost", 0)))
+    unloading_cost = max(0, js_round(market_entry.get("unloadingCost", 0)))
+    market_fees = max(0, js_round(gross_revenue * float(market_entry.get("marketFeeRate", 0.02))))
+    other_costs = max(0, js_round(market_entry.get("otherCosts", 0)))
+
+    storage_per_day = crop["storageCostPerQuintalPerDay"].get(storage_type, 0)
+    storage_cost = max(0, js_round(storage_per_day * quantity_quintals * wait))
+
+    transit_spoilage_rate = (
+        min(0.04, float(market_entry.get("distanceKm", 0)) * 0.00022)
+        if crop["category"] in ("Vegetable", "Fruit")
+        else min(0.01, float(market_entry.get("distanceKm", 0)) * 0.00004)
+    )
+    storage_spoilage_rate = crop["dailySpoilageRate"].get(storage_type, 0.002) * wait
+    combined_spoilage_pct = (transit_spoilage_rate + storage_spoilage_rate) * 100.0
+    spoilage_loss = max(0, js_round(gross_revenue * (combined_spoilage_pct / 100.0)))
+
+    total_expenses = (
+        transport_cost + loading_cost + unloading_cost + market_fees + storage_cost + spoilage_loss + other_costs
+    )
+    net_proceeds = js_round(gross_revenue - total_expenses)
+    net_per_quintal = js_round(net_proceeds / quantity_quintals)
+
+    return {
+        **market_entry,
+        "pricePerQuintal": price_per_quintal,
+        "pricePerKg": js_to_fixed(price_per_quintal / 100.0, 2),
+        "quantityQuintals": quantity_quintals,
+        "grossRevenue": gross_revenue,
+        "transportCost": transport_cost,
+        "loadingCost": loading_cost,
+        "unloadingCost": unloading_cost,
+        "marketFees": market_fees,
+        "storageCost": storage_cost,
+        "otherCosts": other_costs,
+        "spoilagePct": js_to_fixed(combined_spoilage_pct, 1),
+        "spoilageLoss": spoilage_loss,
+        "totalExpenses": total_expenses,
+        "netProceeds": net_proceeds,
+        "netPerQuintal": net_per_quintal,
+        "waitDays": wait,
+        "expenseRatioPct": js_to_fixed((total_expenses / gross_revenue) * 100.0, 1) if gross_revenue > 0 else 0,
+    }
+
+
 def evaluate_sell_decision(
     best_market: dict[str, Any],
     crop: dict[str, Any],
@@ -245,7 +307,39 @@ def evaluate_sell_decision(
         max(0, min(int(crop["peakWaitDay"]), math.floor(safe_shelf_days * 0.7))),
     )
 
-    sell_now = calculate_market_breakdown(best_market, crop, crop_input, {"waitDays": 0})
+    sell_now = (
+        calculate_mandi_sell_breakdown(best_market, crop, crop_input, wait_days=0)
+        if best_market.get("isActualPrice")
+        else calculate_market_breakdown(best_market, crop, crop_input, {"waitDays": 0})
+    )
+
+    # Do not fabricate upward/downward future trends when only a single mandi date exists
+    if best_market.get("isActualPrice") and crop.get("trendBasis") == "insufficient_history":
+        date_display = best_market.get("priceDateDisplay") or best_market.get("priceDate") or "the reported date"
+        freshness_note = (
+            f"Based on actual AGMARKNET {best_market.get('priceBasis', 'modal price').replace('_', ' ')} "
+            f"from {date_display}."
+        )
+        return {
+            "action": "sell_now",
+            "headline": "Sell Now (Insufficient Multi-Day Trend Data)",
+            "recommendedDays": 0,
+            "sellNow": sell_now,
+            "waitOption": None,
+            "estimatedDifference": 0,
+            "reason": (
+                f"{freshness_note} Only a single arrival date is available in the imported dataset, so no future "
+                f"price gain is projected. Compare estimated net earnings across nearby mandis before selling."
+            ),
+            "risks": [
+                {
+                    "level": "moderate",
+                    "title": "Single-Date Price Snapshot",
+                    "detail": "More historical arrival dates are required to estimate short-term price trends reliably.",
+                },
+                *_build_risks(crop, storage_type, 0, safe_shelf_days),
+            ],
+        }
 
     if candidate_wait_days < 2:
         reason = (
@@ -268,11 +362,21 @@ def evaluate_sell_decision(
     est_gain_multiplier = 1.0 + (daily_pct * candidate_wait_days) / 100.0
     est_future_price = js_round(sell_now["pricePerQuintal"] * est_gain_multiplier)
 
-    wait_option = calculate_market_breakdown(
-        best_market,
-        crop,
-        crop_input,
-        {"waitDays": candidate_wait_days, "overridePricePerQuintal": est_future_price},
+    wait_option = (
+        calculate_mandi_sell_breakdown(
+            best_market,
+            crop,
+            crop_input,
+            wait_days=candidate_wait_days,
+            override_price_per_quintal=est_future_price,
+        )
+        if best_market.get("isActualPrice")
+        else calculate_market_breakdown(
+            best_market,
+            crop,
+            crop_input,
+            {"waitDays": candidate_wait_days, "overridePricePerQuintal": est_future_price},
+        )
     )
 
     diff = wait_option["netProceeds"] - sell_now["netProceeds"]

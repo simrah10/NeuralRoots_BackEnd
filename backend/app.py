@@ -13,11 +13,13 @@ from config import Config
 from database.db import DatabaseConnectionError, init_db, ping_db, set_db_override
 from routes.ai_routes import ai_bp
 from routes.crop_routes import crop_bp
+from routes.mandi_routes import mandi_bp
 from routes.market_routes import market_bp
 from routes.recommendation_routes import recommendation_bp
 from routes.simulation_routes import simulation_bp
 from routes.voice_routes import voice_bp
 from services.gemini_service import is_gemini_configured
+from services.mandi_service import get_mandi_dataset_metadata
 from utils.formatters import api_error, api_success
 
 logging.basicConfig(
@@ -91,6 +93,7 @@ def create_app(test_config: dict | None = None, db_override=None) -> Flask:
 
     app.register_blueprint(crop_bp)
     app.register_blueprint(market_bp)
+    app.register_blueprint(mandi_bp)
     app.register_blueprint(recommendation_bp)
     app.register_blueprint(simulation_bp)
     app.register_blueprint(ai_bp)
@@ -99,6 +102,12 @@ def create_app(test_config: dict | None = None, db_override=None) -> Flask:
     @app.route("/api/health", methods=["GET"])
     def health():
         db_connected = ping_db()
+        mandi_meta = None
+        if db_connected:
+            try:
+                mandi_meta = get_mandi_dataset_metadata()
+            except DatabaseConnectionError:
+                mandi_meta = None
         return api_success({
             "status": "ok" if db_connected else "degraded",
             "service": "NeuralRoots Backend",
@@ -107,6 +116,16 @@ def create_app(test_config: dict | None = None, db_override=None) -> Flask:
                 "databaseName": Config.MONGODB_DATABASE,
                 "connected": db_connected,
             },
+            "mandiData": (
+                {
+                    "hasData": mandi_meta["hasData"],
+                    "totalRecords": mandi_meta["totalRecords"],
+                    "latestArrivalDate": mandi_meta["latestArrivalDate"],
+                    "dataSource": mandi_meta["dataSource"],
+                }
+                if mandi_meta
+                else None
+            ),
             "geminiConfigured": is_gemini_configured(),
             "geminiModel": Config.GEMINI_MODEL,
         })

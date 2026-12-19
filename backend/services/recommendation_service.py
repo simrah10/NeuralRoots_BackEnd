@@ -19,20 +19,44 @@ def generate_recommendation(
     save: bool = True,
     ai_explanation: Optional[str] = None,
     comparison_id: Optional[str] = None,
+    use_mandi_data: bool = True,
+    include_all_locations: bool = False,
+    include_demo_fallback: bool = True,
+    state: Optional[str] = None,
+    district: Optional[str] = None,
+    market: Optional[str] = None,
+    variety: Optional[str] = None,
+    grade: Optional[str] = None,
+    arrival_date: Optional[str] = None,
+    cost_params: Optional[dict[str, Any]] = None,
     db=None,
 ) -> dict[str, Any]:
     """Calculate ranked markets + Sell Now vs Wait decision and optionally persist to 'recommendations'."""
     comparison = compare_markets_and_summarize(
-        crop_input, wait_days=0, save_history=False, db=db
+        crop_input,
+        wait_days=0,
+        save_history=False,
+        use_mandi_data=use_mandi_data,
+        include_all_locations=include_all_locations,
+        include_demo_fallback=include_demo_fallback,
+        state=state,
+        district=district,
+        market=market,
+        variety=variety,
+        grade=grade,
+        arrival_date=arrival_date,
+        cost_params=cost_params,
+        db=db,
     )
     crop = comparison["crop"]
     best_market = comparison["bestMarket"]
     runner_up = comparison["runnerUpMarket"]
+    data_source_info = comparison.get("dataSourceInfo")
 
-    decision = evaluate_sell_decision(best_market, crop, crop_input)
+    decision = evaluate_sell_decision(best_market, crop, crop_input) if best_market else None
 
     rec_id = None
-    if save and best_market:
+    if save and best_market and decision:
         doc = {
             "comparisonRef": parse_object_id(comparison_id) if comparison_id else None,
             "cropId": crop["id"],
@@ -51,9 +75,14 @@ def generate_recommendation(
                     "name": m["name"],
                     "netProceeds": m["netProceeds"],
                     "netRank": m["netRank"],
+                    "pricePerQuintal": m["pricePerQuintal"],
+                    "isActualPrice": m.get("isActualPrice", False),
+                    "priceDate": m.get("priceDate"),
+                    "dataSource": m.get("dataSource"),
                 }
                 for m in comparison["markets"]
             ],
+            "dataSourceInfo": data_source_info,
             "aiExplanation": ai_explanation,
             "language": language,
             "createdAt": datetime.now(timezone.utc),
@@ -73,6 +102,7 @@ def generate_recommendation(
         "runnerUpMarket": runner_up,
         "allMarkets": comparison["markets"],
         "decision": decision,
+        "dataSourceInfo": data_source_info,
         "aiExplanation": ai_explanation,
         "language": language,
     }

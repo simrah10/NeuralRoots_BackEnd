@@ -2,15 +2,16 @@
 
 from flask import Blueprint, request
 
+from services.mandi_service import get_mandi_summary
 from services.market_service import (
     compare_markets_and_summarize,
-    get_all_crops,
     get_all_markets,
     get_comparison_history,
     get_comparison_history_by_id,
+    get_valid_crop_ids,
 )
 from utils.formatters import api_error, api_success
-from utils.validators import VALID_SORTS, validate_crop_submission
+from utils.validators import VALID_SORTS, validate_cost_params, validate_crop_submission
 
 market_bp = Blueprint("markets", __name__)
 
@@ -28,7 +29,11 @@ MARKET_TYPES = [
 def list_markets():
     market_type = request.args.get("type", "All")
     markets = get_all_markets(market_type=market_type)
-    return api_success({"markets": markets, "marketTypes": MARKET_TYPES})
+    return api_success({
+        "markets": markets,
+        "marketTypes": MARKET_TYPES,
+        "mandiSummary": get_mandi_summary(),
+    })
 
 
 @market_bp.route("/api/markets/compare", methods=["POST"])
@@ -36,8 +41,10 @@ def compare_markets():
     payload = request.get_json(silent=True) or {}
     crop_input = payload.get("cropInput") if isinstance(payload.get("cropInput"), dict) else payload
 
-    valid_ids = {c["id"] for c in get_all_crops()}
+    valid_ids = get_valid_crop_ids()
     errors = validate_crop_submission(crop_input, valid_crop_ids=valid_ids)
+    cost_params, cost_errors = validate_cost_params(payload.get("costParams"))
+    errors.update(cost_errors)
     if errors:
         return api_error("Invalid crop comparison inputs.", 400, details=errors)
 
@@ -52,14 +59,30 @@ def compare_markets():
         return api_error("waitDays must be a valid non-negative number.", 400)
 
     save_history = bool(payload.get("saveHistory", False))
+    use_mandi_data = payload.get("useMandiData", True) is not False
+    include_all_locations = bool(payload.get("includeAllLocations", False))
+    include_demo_fallback = payload.get("includeDemoFallback", True) is not False
 
-    result = compare_markets_and_summarize(
-        crop_input=crop_input,
-        wait_days=wait_days,
-        sort_by=sort_by,
-        market_type=market_type,
-        save_history=save_history,
-    )
+    try:
+        result = compare_markets_and_summarize(
+            crop_input=crop_input,
+            wait_days=wait_days,
+            sort_by=sort_by,
+            market_type=market_type,
+            save_history=save_history,
+            use_mandi_data=use_mandi_data,
+            include_all_locations=include_all_locations,
+            include_demo_fallback=include_demo_fallback,
+            state=payload.get("state"),
+            district=payload.get("district"),
+            market=payload.get("market"),
+            variety=payload.get("variety"),
+            grade=payload.get("grade"),
+            arrival_date=payload.get("date") or payload.get("arrivalDate"),
+            cost_params=cost_params,
+        )
+    except ValueError as exc:
+        return api_error(str(exc), 400)
     return api_success(result)
 
 

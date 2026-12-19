@@ -1,0 +1,27 @@
+State,District,Market,Commodity,Variety,Grade,Arrival_Date,Min_x0020_Price,Max_x0020_Price,Modal_x0020_Price
+"Andhra Pradesh",Prakasam,"Maddipadu APMC","Bengal Gram(Gram)(Whole)",Gulabi,FAQ,19/12/2026,5920,5920,5920
+"Andhra Pradesh",Prakasam,"Darsi APMC","Paddy(Fine/Superfine/Grade A)","B P T",Local,19/12/2026,3000,3200,3200
+"Andhra Pradesh",Kakinada,"Pithapuram APMC",Paddy(Common),5001,FAQ,19/12/2026,2440,2460,2450
+Telangana,"Bhadradri Kothagudem","Bhadrachalam APMC",Cotton,"Cotton (Unginned)",FAQ,19/12/2026,9200,9200,9200
+"Andhra Pradesh",Prakasam,"Maddipadu APMC","Paddy(Fine/Superfine/Grade A)","B P T",FAQ,19/12/2026,2800,2800,2800
+"Andhra Pradesh","YSR Kadapa","Mydukur APMC",Paddy(Common),"Sona Masuri (OLD)",Local,19/12/2026,2300,2500,2400
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Turnip,Turnip,FAQ,19/12/2026,1200,1600,1400
+"Andhra Pradesh",Prakasam,"Maddipadu APMC","Bajra(Pearl Millet/Cumbu)",Bold,FAQ,19/12/2026,2900,2900,2900
+"Andhra Pradesh",Prakasam,"Darsi APMC",Cotton,Desi,Local,19/12/2026,9000,9200,9200
+"Andhra Pradesh",Srikakulam,"Kanchili APMC",Paddy(Common),Paddy,FAQ,19/12/2026,2441,2441,2441
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Raddish,Raddish,FAQ,19/12/2026,800,1600,1200
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC","Field Pea","Field Pea",FAQ,19/12/2026,2000,3600,2800
+Telangana,"Bhadradri Kothagudem","Bhadrachalam APMC","Paddy(Fine/Superfine/Grade A)","Swarna Masuri (New)",FAQ,19/12/2026,3000,3000,3000
+"Andhra Pradesh",Polavaram,"Rampachodvaram APMC","Paddy(Fine/Superfine/Grade A)",1001,"Grade Range-2",19/12/2026,2421,2461,2441
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Tomato,Tomato,FAQ,19/12/2026,2000,3000,2500
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Potato,Potato,FAQ,19/12/2026,1000,2000,1500
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Onion,Onion,FAQ,19/12/2026,2500,3500,3000
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Carrot,Carrot,FAQ,19/12/2026,2000,4000,3000
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Apple,Apple,"Grade A",19/12/2026,6000,12000,9000
+"Andhra Pradesh",Ananthapuramu,"Rapthadu APMC","Ground Nut Seed","Ground Nut Seed","Grade Range-1",19/12/2026,13000,14500,14000
+"Andhra Pradesh",Kakinada,"Karapa APMC","Paddy(Fine/Superfine/Grade A)",1001,FAQ,19/12/2026,2441,2461,2451
+Telangana,"Bhadradri Kothagudem","Bhadrachalam APMC","Paddy(Fine/Superfine/Grade A)","Samba Masuri",FAQ,19/12/2026,3500,3500,3500
+"Andhra Pradesh",Palnadu,"Ipur APMC",Paddy(Common),Paddy,FAQ,19/12/2026,2150,2450,2250
+"Andhra Pradesh",Ananthapuramu,"Singanamala APMC",Groundnut,Local,"Grade Range-1",19/12/2026,8000,10000,9000
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Cauliflower,Cauliflower,FAQ,19/12/2026,1000,2000,1500
+Punjab,Hoshiarpur,"Mukerian(Talwara) APMC",Banana,"Banana - Ripe","Grade A",19/12/2026,2000,3000,2500
