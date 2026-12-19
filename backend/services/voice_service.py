@@ -15,10 +15,9 @@ from services.gemini_service import (
     LANGUAGE_LABELS,
     NEURALROOTS_SYSTEM_INSTRUCTION,
     GeminiServiceError,
-    _TIMEOUT_ERRORS,
     _get_client,
     _parse_json_object,
-    map_gemini_api_error,
+    retry_transient_gemini_call,
 )
 from utils.validators import (
     ALLOWED_AUDIO_EXTENSIONS,
@@ -110,17 +109,21 @@ def process_voice_question(
             "If the audio is unclear or silent, ask the farmer politely to repeat their question."
         )
 
-        response = client.models.generate_content(
-            model=Config.GEMINI_MODEL,
-            contents=[
-                types.Part.from_bytes(data=payload_bytes, mime_type=norm_mime),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                system_instruction=NEURALROOTS_SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                temperature=0.3,
+        response = retry_transient_gemini_call(
+            lambda: client.models.generate_content(
+                model=Config.GEMINI_MODEL,
+                contents=[
+                    types.Part.from_bytes(data=payload_bytes, mime_type=norm_mime),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    system_instruction=NEURALROOTS_SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    temperature=0.3,
+                ),
             ),
+            operation="voice_question",
+            manual_fallback_hint="You can retry or type your question below.",
         )
 
         raw = getattr(response, "text", None)
@@ -156,18 +159,6 @@ def process_voice_question(
 
     except (VoiceValidationError, GeminiServiceError):
         raise
-    except _TIMEOUT_ERRORS as exc:
-        raise GeminiServiceError(
-            "Gemini voice processing timed out. Please try again or type your question.",
-            code="timeout",
-            status_code=504,
-        ) from exc
-    except genai_errors.APIError as exc:
-        raise map_gemini_api_error(
-            exc,
-            operation="voice_question",
-            manual_fallback_hint="You can still type your question below.",
-        ) from exc
     except Exception as exc:
         logger.exception("Voice processing failed")
         raise GeminiServiceError(

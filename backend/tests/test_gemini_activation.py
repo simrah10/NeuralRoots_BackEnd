@@ -499,3 +499,176 @@ def test_default_model_fallback_and_all_gemini_services_use_configured_model(gem
     # All 6 generate_content calls across interview start/message, chat, analyze, explain, and voice used the configured model
     assert len(observed_models) == 6
     assert all(m == override_model for m in observed_models)
+
+
+def test_upstream_504_and_503_controlled_single_retry_and_budget_guard(gemini_env, monkeypatch):
+    import time as time_module
+    import httpx2
+
+    client, db = gemini_env
+    monkeypatch.setattr(Config, "GEMINI_RETRY_BACKOFF_SECONDS", 0.5)
+    monkeypatch.setattr(Config, "GEMINI_RETRY_BUDGET_SECONDS", 28)
+
+    sleeps = []
+    monkeypatch.setattr(time_module, "sleep", lambda s: sleeps.append(s))
+
+    sample_crop_input = {
+        "cropId": "wheat",
+        "location": "Nashik, Maharashtra",
+        "quantity": 10,
+        "unit": "quintals",
+        "qualityGrade": "A",
+        "harvestDate": "2026-12-18",
+        "maxWaitDays": 5,
+        "storageAvailability": "basic",
+    }
+
+    # 1. Fast transient 504 DEADLINE_EXCEEDED on /api/assistant/analyze -> retries once and succeeds
+    calls = {"n": 0}
+
+    class Flaky504Models:
+        def generate_content(self, model, contents, config):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise genai_errors.APIError(
+                    504,
+                    {
+                        "error": {
+                            "code": 504,
+                            "status": "DEADLINE_EXCEEDED",
+                            "message": "Deadline expired before operation could complete.",
+                        }
+                    },
+                )
+            return SimpleNamespace(
+                text=json.dumps({
+                    "summary": "Recovered on retry",
+                    "recommendationReason": "Net best",
+                    "expenseInsight": "Fees included",
+                    "sellingConsiderations": "Estimates only",
+                })
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=Flaky504Models()))
+    res = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res.status_code == 200
+    assert res.get_json()["data"]["analysis"]["summary"] == "Recovered on retry"
+    assert calls["n"] == 2
+    assert sleeps == [0.5]
+    assert db["chat_history"].count_documents({}) == 0
+
+    # 2. Persistent 504 -> stops after 2 total attempts (at most 1 retry) with actionable metadata
+    sleeps.clear()
+    calls["n"] = 0
+
+    class Always504Models:
+        def generate_content(self, model, contents, config):
+            calls["n"] += 1
+            raise genai_errors.APIError(
+                504,
+                {
+                    "error": {
+                        "code": 504,
+                        "status": "DEADLINE_EXCEEDED",
+                        "message": "Deadline expired before operation could complete.",
+                    }
+                },
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=Always504Models()))
+    res2 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res2.status_code == 504
+    body2 = res2.get_json()
+    assert calls["n"] == 2
+    assert len(sleeps) == 1
+    assert body2["details"]["code"] == "timeout"
+    assert body2["details"]["upstreamStatus"] == 504
+    assert body2["details"]["upstreamErrorStatus"] == "DEADLINE_EXCEEDED"
+    assert body2["details"]["retryable"] is True
+    assert body2["details"]["attemptsMade"] == 2
+    assert body2["details"]["fallbackAvailable"] is True
+    assert "safe" in body2["error"].lower()
+
+    # 3. Slow 504 exhausting budget -> skips retry (attemptsMade == 1)
+    sleeps.clear()
+    calls["n"] = 0
+    clock_ticks = iter([100.0, 125.0])  # started=100s, after attempt 1=125s -> 25s elapsed > 28s budget
+    monkeypatch.setattr(time_module, "monotonic", lambda: next(clock_ticks))
+    res3 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res3.status_code == 504
+    assert calls["n"] == 1
+    assert sleeps == []
+    assert res3.get_json()["details"]["attemptsMade"] == 1
+
+    # 4. Non-retryable 400 INVALID_ARGUMENT -> never retries
+    monkeypatch.setattr(time_module, "monotonic", lambda: 100.0)
+    sleeps.clear()
+    calls["n"] = 0
+
+    class NonRetryable400Models:
+        def generate_content(self, model, contents, config):
+            calls["n"] += 1
+            raise genai_errors.APIError(
+                400,
+                {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Bad payload"}},
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=NonRetryable400Models()))
+    res4 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res4.status_code == 502
+    assert calls["n"] == 1
+    assert sleeps == []
+    assert res4.get_json()["details"]["retryable"] is False
+    assert res4.get_json()["details"]["attemptsMade"] == 1
+
+    # 5. Client-side httpx2.TimeoutException maps cleanly to 504 timeout (not 503 network_or_unknown)
+    class Httpx2TimeoutModels:
+        def generate_content(self, model, contents, config):
+            raise httpx2.TimeoutException("read timeout")
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=Httpx2TimeoutModels()))
+    res5 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res5.status_code == 504
+    assert res5.get_json()["details"]["code"] == "timeout"
+    assert res5.get_json()["details"]["retryable"] is True
+
+    # 6. Transient 503 UNAVAILABLE retries once and succeeds
+    sleeps.clear()
+    calls["n"] = 0
+
+    class Flaky503Models:
+        def generate_content(self, model, contents, config):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise genai_errors.APIError(
+                    503,
+                    {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Service overloaded"}},
+                )
+            return SimpleNamespace(
+                text=json.dumps({
+                    "summary": "Recovered from 503",
+                    "recommendationReason": "Reason",
+                    "expenseInsight": "Expense",
+                    "sellingConsiderations": "Risk",
+                })
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=Flaky503Models()))
+    res6 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res6.status_code == 200
+    assert calls["n"] == 2
+    assert sleeps == [0.5]
+
+
+def test_env_var_model_precedence_over_default(monkeypatch):
+    import importlib
+    import config as config_module
+
+    original_config_cls = config_module.Config
+    try:
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-env-override-check")
+        reloaded = importlib.reload(config_module)
+        assert reloaded.Config.DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+        assert reloaded.Config.GEMINI_MODEL == "gemini-env-override-check"
+    finally:
+        config_module.Config = original_config_cls

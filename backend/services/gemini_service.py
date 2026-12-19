@@ -4,7 +4,8 @@ import json
 import logging
 import re
 import socket
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional, TypeVar
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -12,11 +13,20 @@ from google.genai import types
 
 from config import Config
 
-try:
-    import httpx
-    _TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, socket.timeout, httpx.TimeoutException)
-except ImportError:
-    _TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
+_timeout_error_types: list[type[BaseException]] = [TimeoutError, socket.timeout]
+for _http_mod_name in ("httpx", "httpx2"):
+    try:
+        _http_mod = __import__(_http_mod_name)
+        _timeout_cls = getattr(_http_mod, "TimeoutException", None)
+        if isinstance(_timeout_cls, type) and issubclass(_timeout_cls, BaseException):
+            _timeout_error_types.append(_timeout_cls)
+    except ImportError:
+        pass
+_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = tuple(_timeout_error_types)
+
+_T = TypeVar("_T")
+_MIN_RETRY_WINDOW_SECONDS = 5.0
+_MAX_RETRY_BACKOFF_SECONDS = 2.0
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +66,8 @@ class GeminiServiceError(Exception):
         upstream_reason: Optional[str] = None,
         upstream_message: Optional[str] = None,
         field_violations: Optional[list[dict[str, str]]] = None,
+        retryable: Optional[bool] = None,
+        attempts_made: Optional[int] = None,
     ):
         super().__init__(message)
         self.message = message
@@ -66,6 +78,8 @@ class GeminiServiceError(Exception):
         self.upstream_reason = upstream_reason
         self.upstream_message = upstream_message
         self.field_violations = field_violations or []
+        self.retryable = retryable
+        self.attempts_made = attempts_made
 
     def to_sanitized_details(self) -> dict[str, Any]:
         """Return safe, non-sensitive upstream metadata for API error responses."""
@@ -80,6 +94,10 @@ class GeminiServiceError(Exception):
             details["upstreamMessage"] = self.upstream_message
         if self.field_violations:
             details["fieldViolations"] = self.field_violations
+        if self.retryable is not None:
+            details["retryable"] = self.retryable
+        if self.attempts_made is not None:
+            details["attemptsMade"] = self.attempts_made
         return details
 
 
@@ -168,10 +186,18 @@ def _extract_google_api_error_info(exc: genai_errors.APIError) -> dict[str, Any]
     }
 
 
+def _is_transient_retryable_api_error(info: dict[str, Any]) -> bool:
+    """Return True strictly for transient upstream 503/504 availability or deadline errors."""
+    http_status = info["http_status"]
+    google_status = (info.get("google_status") or "").upper()
+    return http_status in (503, 504) or google_status in ("UNAVAILABLE", "DEADLINE_EXCEEDED")
+
+
 def map_gemini_api_error(
     exc: genai_errors.APIError,
     operation: str = "generate_content",
     manual_fallback_hint: str = "",
+    attempts_made: int = 1,
 ) -> GeminiServiceError:
     """Log the sanitized original Google API error and map it accurately without misreporting 400s."""
     info = _extract_google_api_error_info(exc)
@@ -183,23 +209,25 @@ def map_gemini_api_error(
     msg_lower = message.lower()
 
     logger.error(
-        "Google Gemini APIError | op=%s | model=%s | http_status=%s | google_status=%s | reason=%s | message=%s | field_violations=%s",
+        "Google Gemini APIError | op=%s | model=%s | http_status=%s | google_status=%s | reason=%s | attempts=%s | message=%s | field_violations=%s",
         operation,
         Config.GEMINI_MODEL,
         http_status,
         google_status or "UNKNOWN",
         reason or "NONE",
+        attempts_made,
         message or "(no message)",
         json.dumps(field_violations, ensure_ascii=False) if field_violations else "[]",
     )
 
     suffix = f" {manual_fallback_hint.strip()}" if manual_fallback_hint.strip() else ""
-    common_kwargs = {
+    common_kwargs: dict[str, Any] = {
         "upstream_status": http_status,
         "upstream_error_status": google_status or None,
         "upstream_reason": reason or None,
         "upstream_message": message or None,
         "field_violations": field_violations,
+        "attempts_made": attempts_made,
     }
 
     if (
@@ -211,6 +239,7 @@ def map_gemini_api_error(
             f"Gemini API quota or rate limit reached.{suffix}",
             code="quota_exceeded",
             status_code=429,
+            retryable=True,
             **common_kwargs,
         )
 
@@ -221,6 +250,7 @@ def map_gemini_api_error(
             f"Gemini API key is invalid, expired, or revoked.{suffix}",
             code="invalid_api_key",
             status_code=503,
+            retryable=False,
             **common_kwargs,
         )
 
@@ -229,6 +259,7 @@ def map_gemini_api_error(
             f"Gemini API access is restricted or unauthorized for this backend.{suffix}",
             code="api_key_restricted",
             status_code=503,
+            retryable=False,
             **common_kwargs,
         )
 
@@ -237,6 +268,7 @@ def map_gemini_api_error(
             f"Configured Gemini model '{Config.GEMINI_MODEL}' was not found on the API endpoint.{suffix}",
             code="model_not_found",
             status_code=502,
+            retryable=False,
             **common_kwargs,
         )
 
@@ -245,22 +277,27 @@ def map_gemini_api_error(
             f"Gemini rejected the request payload (HTTP 400).{suffix}",
             code="invalid_request",
             status_code=502,
+            retryable=False,
             **common_kwargs,
         )
 
     if http_status == 504 or google_status == "DEADLINE_EXCEEDED":
+        hint = suffix or " Your entered information is safe — please retry in a moment or continue manually."
         return GeminiServiceError(
-            f"Gemini AI request timed out.{suffix}",
+            f"Gemini AI request timed out before completing (HTTP 504).{hint}",
             code="timeout",
             status_code=504,
+            retryable=True,
             **common_kwargs,
         )
 
     if http_status == 503 or google_status == "UNAVAILABLE":
+        hint = suffix or " Your entered information is safe — please retry shortly or continue manually."
         return GeminiServiceError(
-            f"Gemini AI service is temporarily unavailable.{suffix}",
+            f"Gemini AI service is temporarily unavailable (HTTP 503).{hint}",
             code="service_unavailable",
             status_code=503,
+            retryable=True,
             **common_kwargs,
         )
 
@@ -268,8 +305,81 @@ def map_gemini_api_error(
         f"Unable to complete Gemini AI request right now.{suffix}",
         code="api_error",
         status_code=502,
+        retryable=False,
         **common_kwargs,
     )
+
+
+def retry_transient_gemini_call(
+    call_fn: Callable[[], _T],
+    operation: str = "generate_content",
+    manual_fallback_hint: str = "",
+) -> _T:
+    """Execute a read-only Gemini inference call with at most ONE controlled retry for transient 503/504 errors.
+
+    Only retries when remaining wall-clock budget fits safely below frontend and Gunicorn timeouts.
+    """
+    started = time.monotonic()
+    backoff = min(_MAX_RETRY_BACKOFF_SECONDS, max(0.0, float(Config.GEMINI_RETRY_BACKOFF_SECONDS)))
+    budget = max(_MIN_RETRY_WINDOW_SECONDS, float(Config.GEMINI_RETRY_BUDGET_SECONDS))
+
+    for attempt in (1, 2):
+        try:
+            return call_fn()
+        except genai_errors.APIError as exc:
+            info = _extract_google_api_error_info(exc)
+            elapsed = time.monotonic() - started
+            remaining_after_backoff = budget - elapsed - backoff
+            if (
+                attempt == 1
+                and _is_transient_retryable_api_error(info)
+                and remaining_after_backoff >= _MIN_RETRY_WINDOW_SECONDS
+            ):
+                logger.warning(
+                    "Transient Google Gemini error | op=%s | model=%s | http_status=%s | google_status=%s | elapsed_s=%.2f | retrying_once_after_s=%.2f",
+                    operation,
+                    Config.GEMINI_MODEL,
+                    info["http_status"],
+                    info["google_status"] or "UNKNOWN",
+                    elapsed,
+                    backoff,
+                )
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+
+            if attempt == 1 and _is_transient_retryable_api_error(info):
+                logger.warning(
+                    "Skipping Gemini retry due to time budget | op=%s | model=%s | http_status=%s | elapsed_s=%.2f | budget_s=%.2f",
+                    operation,
+                    Config.GEMINI_MODEL,
+                    info["http_status"],
+                    elapsed,
+                    budget,
+                )
+            raise map_gemini_api_error(
+                exc,
+                operation=operation,
+                manual_fallback_hint=manual_fallback_hint,
+                attempts_made=attempt,
+            ) from exc
+        except _TIMEOUT_ERRORS as exc:
+            logger.error(
+                "Google Gemini client timeout | op=%s | model=%s | attempts=%s | elapsed_s=%.2f | timeout_s=%s",
+                operation,
+                Config.GEMINI_MODEL,
+                attempt,
+                time.monotonic() - started,
+                Config.GEMINI_TIMEOUT_SECONDS,
+            )
+            hint = f" {manual_fallback_hint.strip()}" if manual_fallback_hint.strip() else " Your entered information is safe — please retry in a moment or continue manually."
+            raise GeminiServiceError(
+                f"Gemini AI request timed out.{hint}",
+                code="timeout",
+                status_code=504,
+                retryable=True,
+                attempts_made=attempt,
+            ) from exc
 
 
 def is_gemini_configured() -> bool:
@@ -314,25 +424,23 @@ def _generate_text(prompt: str, response_mime_type: Optional[str] = None) -> str
         config_kwargs["response_mime_type"] = response_mime_type
 
     try:
-        response = client.models.generate_content(
-            model=Config.GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
+        response = retry_transient_gemini_call(
+            lambda: client.models.generate_content(
+                model=Config.GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            ),
+            operation="generate_text",
         )
-    except genai_errors.APIError as exc:
-        raise map_gemini_api_error(exc, operation="generate_text") from exc
-    except _TIMEOUT_ERRORS as exc:
-        raise GeminiServiceError(
-            "Gemini AI request timed out. Please try again.",
-            code="timeout",
-            status_code=504,
-        ) from exc
+    except GeminiServiceError:
+        raise
     except Exception as exc:
         logger.exception("Unexpected Gemini error")
         raise GeminiServiceError(
             "AI assistant is temporarily unavailable. Market calculations still work normally.",
             code="network_or_unknown",
             status_code=503,
+            retryable=True,
         ) from exc
 
     text = getattr(response, "text", None)
@@ -472,33 +580,28 @@ def _generate_json_contents(
     """Call Gemini expecting a JSON object response; never falls back to fake text."""
     client = _get_client()
     try:
-        response = client.models.generate_content(
-            model=Config.GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                response_mime_type="application/json",
-                temperature=temperature,
+        response = retry_transient_gemini_call(
+            lambda: client.models.generate_content(
+                model=Config.GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    temperature=temperature,
+                ),
             ),
-        )
-    except genai_errors.APIError as exc:
-        raise map_gemini_api_error(
-            exc,
             operation=operation,
-            manual_fallback_hint="You can continue filling the form manually.",
-        ) from exc
-    except _TIMEOUT_ERRORS as exc:
-        raise GeminiServiceError(
-            "Gemini AI request timed out. Please retry or continue filling the form manually.",
-            code="timeout",
-            status_code=504,
-        ) from exc
+            manual_fallback_hint="Your entered information is safe — please retry or continue filling the form manually.",
+        )
+    except GeminiServiceError:
+        raise
     except Exception as exc:
         logger.exception("Unexpected Gemini interview error")
         raise GeminiServiceError(
             "AI assistant is temporarily unavailable. You can continue filling the form manually.",
             code="network_or_unknown",
             status_code=503,
+            retryable=True,
         ) from exc
 
     raw = getattr(response, "text", None)
