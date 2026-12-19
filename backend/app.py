@@ -13,6 +13,7 @@ from config import Config
 from database.db import DatabaseConnectionError, init_db, ping_db, set_db_override
 from routes.ai_routes import ai_bp
 from routes.crop_routes import crop_bp
+from routes.crop_session_routes import crop_session_bp
 from routes.mandi_routes import mandi_bp
 from routes.market_routes import market_bp
 from routes.recommendation_routes import recommendation_bp
@@ -74,6 +75,9 @@ def create_app(test_config: dict | None = None, db_override=None) -> Flask:
             return None
         if request.method != "POST":
             return None
+        # Non-Gemini session actions should never be blocked by AI rate limits
+        if request.path.endswith("/repeat") or request.path.endswith("/confirm"):
+            return None
         if app.config.get("TESTING") and not app.config.get("ENFORCE_RATE_LIMIT"):
             return None
 
@@ -92,6 +96,7 @@ def create_app(test_config: dict | None = None, db_override=None) -> Flask:
         return None
 
     app.register_blueprint(crop_bp)
+    app.register_blueprint(crop_session_bp)
     app.register_blueprint(market_bp)
     app.register_blueprint(mandi_bp)
     app.register_blueprint(recommendation_bp)

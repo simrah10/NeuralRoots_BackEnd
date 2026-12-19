@@ -485,6 +485,10 @@ def init_db(db: Optional[Database] = None) -> None:
 
         ensure_mandi_indexes(target_db)
 
+        target_db["crop_interview_sessions"].create_index([("sessionId", ASCENDING)], unique=True)
+        target_db["crop_interview_sessions"].create_index([("updatedAt", DESCENDING)])
+        target_db["crop_interview_sessions"].create_index([("status", ASCENDING), ("updatedAt", DESCENDING)])
+
         _seed_crops(target_db)
         _seed_markets(target_db)
     except PyMongoError as exc:

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from google import genai
@@ -209,5 +210,279 @@ def explain_recommendation(
     return {
         "explanation": explanation,
         "language": language,
+        "model": Config.GEMINI_MODEL,
+    }
+
+
+def _clean_speech_text(text: str) -> str:
+    """Strip markdown formatting so browser TTS speaks naturally."""
+    cleaned = re.sub(r"[*_`#>]+", "", text or "")
+    cleaned = re.sub(r"^\s*[-•]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _parse_json_object(raw_text: str) -> dict[str, Any]:
+    """Parse JSON object from Gemini response, tolerating accidental markdown fences."""
+    cleaned = str(raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object from Gemini.")
+    return parsed
+
+
+def _generate_json_contents(
+    contents: Any,
+    system_instruction: str,
+    temperature: float = 0.2,
+) -> dict[str, Any]:
+    """Call Gemini expecting a JSON object response; never falls back to fake text."""
+    client = _get_client()
+    try:
+        response = client.models.generate_content(
+            model=Config.GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                temperature=temperature,
+            ),
+        )
+    except genai_errors.APIError as exc:
+        status = getattr(exc, "code", 502) or 502
+        msg_lower = str(exc).lower()
+        if status == 429 or "quota" in msg_lower or "rate" in msg_lower:
+            raise GeminiServiceError(
+                "Gemini API quota or rate limit reached. You can continue filling the form manually or try again shortly.",
+                code="quota_exceeded",
+                status_code=429,
+            ) from exc
+        if status in (401, 403) or "api key" in msg_lower:
+            raise GeminiServiceError(
+                "Gemini API key is invalid or unauthorized. Please continue filling the form manually.",
+                code="invalid_api_key",
+                status_code=503,
+            ) from exc
+        raise GeminiServiceError(
+            "Unable to reach Gemini AI service right now. You can continue filling the form manually.",
+            code="api_error",
+            status_code=502,
+        ) from exc
+    except TimeoutError as exc:
+        raise GeminiServiceError(
+            "Gemini AI request timed out. Please retry or continue filling the form manually.",
+            code="timeout",
+            status_code=504,
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected Gemini interview error")
+        raise GeminiServiceError(
+            "AI assistant is temporarily unavailable. You can continue filling the form manually.",
+            code="network_or_unknown",
+            status_code=503,
+        ) from exc
+
+    raw = getattr(response, "text", None)
+    if not raw or not str(raw).strip():
+        raise GeminiServiceError(
+            "Gemini returned an empty response. Please try again.",
+            code="invalid_response",
+            status_code=502,
+        )
+
+    try:
+        return _parse_json_object(str(raw))
+    except ValueError as exc:
+        logger.warning("Gemini returned non-JSON payload for crop interview turn.")
+        raise GeminiServiceError(
+            "Gemini returned an unexpected format. Please try repeating your answer.",
+            code="invalid_response",
+            status_code=502,
+        ) from exc
+
+
+INTERVIEW_SYSTEM_INSTRUCTION = (
+    "You are NeuralRoots, a warm, patient agricultural assistant interviewing a farmer step by step "
+    "to collect crop-selling details inside the 'Sell My Crop' form. "
+    "Rules: "
+    "1. Ask ONLY ONE question at a time. Never bundle two unrelated questions together. "
+    "2. Understand English, Hindi, Telugu, and mixed-language (Hinglish/Tenglish) answers naturally. "
+    "3. Extract ONLY facts explicitly stated by the farmer—NEVER invent or guess missing values, units, dates, grades, or prices. "
+    "4. Never re-ask a field that is already filled unless the farmer wants to change it or the value is unclear/invalid. "
+    "5. When all required fields are filled and optional fields are either answered or skipped, summarize every collected detail clearly and ask: "
+    "'Are these details correct? Shall I proceed with market comparison?' (localized naturally to the requested language). "
+    "6. Keep replies short (1-3 simple sentences) and farmer-friendly, suitable for speaking aloud via text-to-speech."
+)
+
+
+def generate_interview_start(
+    language: str,
+    interview_steps: list[dict[str, Any]],
+    collected_fields: dict[str, Any],
+    next_step: Optional[dict[str, Any]],
+    crop_catalog: list[dict[str, str]],
+    today_iso: str,
+) -> dict[str, Any]:
+    """Call Gemini to greet the farmer and ask the very first missing interview question."""
+    lang_label = LANGUAGE_LABELS.get(language, "English")
+    prompt = (
+        f"Language to reply in: {lang_label} (code: {language}).\n"
+        f"Today's date (IST): {today_iso}.\n\n"
+        "9-step interview order:\n"
+        f"{json.dumps(interview_steps, ensure_ascii=False, indent=2)}\n\n"
+        "Already collected fields (do NOT re-ask these):\n"
+        f"{json.dumps(collected_fields, ensure_ascii=False, indent=2)}\n\n"
+        "First missing step to ask now:\n"
+        f"{json.dumps(next_step, ensure_ascii=False, indent=2)}\n\n"
+        "Supported crop catalog preview (for awareness only; do not list all of them):\n"
+        f"{json.dumps(crop_catalog[:30], ensure_ascii=False)}\n\n"
+        "Return a valid JSON object with exactly these keys:\n"
+        '- "reply": A warm 1-2 sentence greeting introducing NeuralRoots AI Assistant followed by ONLY the single question for the first missing step (or, if nothing is missing, a brief summary asking for confirmation).\n'
+        '- "speechText": Same message rewritten cleanly for spoken text-to-speech (no markdown, bullets, or emojis).\n'
+        '- "askedStep": Step id being asked (e.g. "crop", "quantity", ..., or "confirm").'
+    )
+    parsed = _generate_json_contents(prompt, INTERVIEW_SYSTEM_INSTRUCTION, temperature=0.3)
+    reply = str(parsed.get("reply") or "").strip()
+    if not reply:
+        raise GeminiServiceError(
+            "Gemini returned an empty greeting. Please retry or use the manual form.",
+            code="invalid_response",
+            status_code=502,
+        )
+    speech_text = _clean_speech_text(str(parsed.get("speechText") or reply))
+    asked_step = str(parsed.get("askedStep") or (next_step["id"] if next_step else "confirm")).strip()
+    return {
+        "reply": reply,
+        "speechText": speech_text,
+        "askedStep": asked_step,
+        "model": Config.GEMINI_MODEL,
+    }
+
+
+def generate_interview_turn(
+    language: str,
+    status: str,
+    interview_steps: list[dict[str, Any]],
+    collected_fields: dict[str, Any],
+    manual_fields: list[str],
+    skipped_optional_fields: list[str],
+    missing_required_fields: list[str],
+    missing_optional_fields: list[str],
+    conversation_history: list[dict[str, Any]],
+    crop_catalog: list[dict[str, str]],
+    suggested_markets: list[str],
+    today_iso: str,
+    user_text: Optional[str] = None,
+    audio_bytes: Optional[bytes] = None,
+    audio_mime_type: Optional[str] = None,
+    validation_feedback: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Process one farmer text or voice turn with Gemini and return structured extraction + next question."""
+    lang_label = LANGUAGE_LABELS.get(language, "English")
+    has_audio = bool(audio_bytes and audio_mime_type)
+
+    instructions = (
+        f"Language to reply in: {lang_label} (code: {language}).\n"
+        f"Current session status: {status}.\n"
+        f"Today's date (IST): {today_iso}.\n\n"
+        "9-step interview schema (in exact order):\n"
+        f"{json.dumps(interview_steps, ensure_ascii=False, indent=2)}\n\n"
+        "Currently collected fields:\n"
+        f"{json.dumps(collected_fields, ensure_ascii=False, indent=2)}\n\n"
+        f"Fields edited manually by the farmer (preserve unless farmer explicitly corrects them now): {json.dumps(manual_fields)}\n"
+        f"Optional fields already skipped: {json.dumps(skipped_optional_fields)}\n"
+        f"Currently missing required steps: {json.dumps(missing_required_fields)}\n"
+        f"Currently missing optional steps: {json.dumps(missing_optional_fields)}\n"
+        f"Known AGMARKNET market names near selected location (optional hints only, never invent prices): {json.dumps(suggested_markets, ensure_ascii=False)}\n"
+        "Valid crop catalog (map regional names like వరి/धान/పత్తి/कपास/టమాట/टमाटर/ఉల్లి/प्याज/గోధుమ/गेहूं to matching cropId):\n"
+        f"{json.dumps(crop_catalog, ensure_ascii=False)}\n\n"
+        "Recent conversation history:\n"
+        f"{json.dumps(conversation_history[-16:], ensure_ascii=False, indent=2)}\n\n"
+    )
+    if validation_feedback:
+        instructions += f"Validation notes from previous turn: {json.dumps(validation_feedback, ensure_ascii=False)}\n\n"
+
+    if has_audio:
+        instructions += (
+            "The farmer answered by voice in the attached audio (may be Telugu, Hindi, English, or mixed language). "
+            "First transcribe accurately into 'transcript'. If audio is silent/unintelligible, set needsClarification=true and politely ask the farmer to repeat.\n\n"
+        )
+    else:
+        instructions += f"Farmer's latest message:\n{json.dumps(user_text or '', ensure_ascii=False)}\n\n"
+
+    instructions += (
+        "Return a valid JSON object with EXACTLY these keys:\n"
+        '- "transcript": Accurate transcription of the farmer\'s latest answer (same as user message if text input).\n'
+        '- "detectedLanguage": Detected language code ("en", "hi", "te", "mixed", or other ISO code).\n'
+        '- "extractedFields": Object containing ONLY fields explicitly stated or corrected in the latest message. Omit or set null for anything not stated:\n'
+        '    - "cropName": string (crop name as stated/normalized)\n'
+        '    - "cropId": string (exact id from crop catalog when confidently matched, else null)\n'
+        '    - "quantity": number (positive numeric amount only, e.g. 20)\n'
+        '    - "unit": "kg" or "quintals" ONLY if explicitly stated (do NOT guess unit! If farmer says "tonnes"/"tons", put "tonnes" in originalUnit and unit="quintals" with quantity multiplied by 10)\n'
+        '    - "originalUnit": string or null (original unit spoken by farmer if mentioned, e.g. "tonnes", "bags", "sacks")\n'
+        '    - "state": string (Indian state name)\n'
+        '    - "district": string (district name)\n'
+        '    - "market": string (optional mandi/market name if given)\n'
+        '    - "harvestStatus": "harvested" or "still_growing"\n'
+        '    - "harvestDate": "YYYY-MM-DD" ONLY if farmer stated an explicit date or clear relative day (e.g. "today", "yesterday", "2 days ago") using Today\'s date above; otherwise null\n'
+        '    - "sellTimeline": short phrase describing when they plan to sell (e.g. "immediately", "within 7 days", "in 2 weeks")\n'
+        '    - "maxWaitDays": integer 0-90 ONLY if reasonably clear from their answer (e.g. today=0, tomorrow=1, 1 week=7, 10 days=10, 2 weeks=14, 1 month=30); otherwise null\n'
+        '    - "storageAvailability": "proper" (cold storage/warehouse/ventilated godown), "basic" (home room/shed), or "none" (no storage/open air)\n'
+        '    - "variety": string (optional variety like BPT, Sona Masuri, Desi, Gulabi)\n'
+        '    - "gradeLabel": string (optional grade label like FAQ, Local, Grade A)\n'
+        '    - "qualityGrade": "A", "B", or "C" ONLY if clearly stated (A=premium/fine/Grade A, B=standard/FAQ/good, C=fair/mixed/low/local)\n'
+        '- "correctionFields": array of field names explicitly changed/corrected from earlier answers (e.g. ["quantity"]).\n'
+        '- "skippedOptionalFields": array containing "market" and/or "varietyOrGrade" ONLY if the farmer explicitly says skip/no preference/don\'t know for that optional field.\n'
+        '- "needsClarification": boolean (true if the answer is unclear, contradictory, incomplete such as quantity without unit, or unrecognized).\n'
+        '- "clarificationField": string or null (step id needing clarification).\n'
+        '- "confirmationIntent": "none" | "confirm" | "edit" | "cancel". Set "confirm" ONLY when status is "confirming" (or all required+optional steps are complete) AND the farmer explicitly approves proceeding with market comparison.\n'
+        '- "reply": Short, warm acknowledgement + ONLY ONE question for the FIRST still-missing field (remember to include fields extracted right now so you NEVER re-ask them!). If NO required or optional fields remain missing, summarize all collected details cleanly (explicitly noting skipped/missing ones) and end with the localized equivalent of: "Are these details correct? Shall I proceed with market comparison?".\n'
+        '- "speechText": Plain spoken version of "reply" suitable for TTS (no markdown, bullets, asterisks, or emojis).\n'
+        '- "askedStep": step id asked next ("crop", "quantity", "state", "district", "market", "harvestStatus", "sellTimeline", "storageAvailability", "varietyOrGrade", "confirm", or "clarification").'
+    )
+
+    contents: Any = (
+        [types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime_type), instructions]
+        if has_audio
+        else instructions
+    )
+    parsed = _generate_json_contents(contents, INTERVIEW_SYSTEM_INSTRUCTION, temperature=0.2)
+    reply = str(parsed.get("reply") or "").strip()
+    if not reply:
+        raise GeminiServiceError(
+            "Gemini returned an empty reply. Please repeat your answer.",
+            code="invalid_response",
+            status_code=502,
+        )
+
+    extracted = parsed.get("extractedFields")
+    if not isinstance(extracted, dict):
+        extracted = {}
+    corrections = parsed.get("correctionFields")
+    if not isinstance(corrections, list):
+        corrections = []
+    skipped = parsed.get("skippedOptionalFields")
+    if not isinstance(skipped, list):
+        skipped = []
+
+    confirm_intent = str(parsed.get("confirmationIntent") or "none").strip().lower()
+    if confirm_intent not in ("none", "confirm", "edit", "cancel"):
+        confirm_intent = "none"
+
+    return {
+        "transcript": str(parsed.get("transcript") or user_text or "").strip(),
+        "detectedLanguage": str(parsed.get("detectedLanguage") or language).strip().lower(),
+        "extractedFields": extracted,
+        "correctionFields": [str(f) for f in corrections if isinstance(f, str)],
+        "skippedOptionalFields": [str(f) for f in skipped if isinstance(f, str)],
+        "needsClarification": bool(parsed.get("needsClarification", False)),
+        "clarificationField": str(parsed.get("clarificationField") or "").strip() or None,
+        "confirmationIntent": confirm_intent,
+        "reply": reply,
+        "speechText": _clean_speech_text(str(parsed.get("speechText") or reply)),
+        "askedStep": str(parsed.get("askedStep") or "").strip() or None,
         "model": Config.GEMINI_MODEL,
     }

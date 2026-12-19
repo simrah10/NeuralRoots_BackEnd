@@ -19,6 +19,7 @@ backend/
 │   └── db.py               # Pooled PyMongo client, indexes, & seed data
 ├── routes/
 │   ├── crop_routes.py
+│   ├── crop_session_routes.py # Conversational Gemini voice/text crop interview APIs
 │   ├── mandi_routes.py     # AGMARKNET mandi prices & location filter APIs
 │   ├── market_routes.py
 │   ├── recommendation_routes.py
@@ -27,6 +28,7 @@ backend/
 │   └── simulation_routes.py
 ├── services/
 │   ├── calculation_service.py  # 1:1 port of frontend calculations.js
+│   ├── crop_session_service.py # 9-step stateful interview, extraction & confirmation
 │   ├── mandi_import_service.py # CSV parsing, normalization, dedup & upsert
 │   ├── mandi_service.py        # Mandi price queries & net-earnings breakdown
 │   ├── market_service.py       # MongoDB queries + Pandas analytics
@@ -40,6 +42,7 @@ backend/
     ├── conftest.py
     ├── test_calculations.py      # Includes Node.js parity tests against calculations.js
     ├── test_api.py               # MongoDB collection, API, Gemini & voice tests
+    ├── test_crop_session.py      # 9-step conversational voice/text interview tests
     └── test_mandi_integration.py # CSV import, dedup, mandi API & comparison tests
 ```
 
@@ -53,6 +56,7 @@ backend/
 6. `chat_history` — Typed and voice AI questions, answers, language, and timestamps
 7. `comparison_history` — Full market comparison snapshots with `ObjectId` references
 8. `mandi_prices` — Imported AGMARKNET mandi market price records with compound unique index preventing duplicates (`stateKey`, `districtKey`, `marketKey`, `commodityKey`, `varietyKey`, `gradeKey`, `arrivalDate`)
+9. `crop_interview_sessions` — Stateful 9-step Gemini AI conversational crop-intake sessions (`sessionId`, `language`, `status`, `collectedFields`, `fieldSources`, `skippedOptionalFields`, `messages`, `updatedAt`)
 
 ## Importing / Updating AGMARKNET CSV Data
 
@@ -170,6 +174,12 @@ python app.py
 | `POST` | `/api/assistant/analyze` | Get structured Gemini market comparison analysis |
 | `POST` | `/api/assistant/explain-recommendation` | Get personalized Gemini explanation of top recommendation |
 | `POST` | `/api/assistant/voice` | Upload `multipart/form-data` audio, returns transcript, answer & saves to `chat_history` |
+| `POST` | `/api/assistant/crop-session/start` | Start a 9-step Gemini guided crop interview (`language`, optional `initialFormData`) |
+| `POST` | `/api/assistant/crop-session/message` | Submit one voice (`multipart/form-data`) or text turn; extracts fields, returns next question & TTS metadata |
+| `GET` | `/api/assistant/crop-session/<sessionId>` | Retrieve full interview state, real-time `formFields`, `progress`, and `submission` preview |
+| `PATCH` | `/api/assistant/crop-session/<sessionId>` | Sync manual form edits (`fields`, optional `clearFields`) so AI preserves them |
+| `POST` | `/api/assistant/crop-session/<sessionId>/repeat` | Replay the latest question & TTS metadata without advancing state |
+| `POST` | `/api/assistant/crop-session/<sessionId>/confirm` | Explicitly confirm & transfer details into the existing Sell My Crop comparison workflow |
 
 ## Running Tests
 

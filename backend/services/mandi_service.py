@@ -902,14 +902,6 @@ def find_matching_mandi_markets(
             }
 
         clauses: list[dict[str, Any]] = [_build_crop_query(crop_id)]
-        if variety:
-            vf = _build_text_filter("varietyKey", variety)
-            if vf:
-                clauses.append(vf)
-        if grade:
-            gf = _build_text_filter("gradeKey", grade)
-            if gf:
-                clauses.append(gf)
         if arrival_date:
             parsed_d = parse_arrival_date(arrival_date)
             if not parsed_d:
@@ -917,6 +909,31 @@ def find_matching_mandi_markets(
             clauses.append({"arrivalDate": parsed_d[0]})
 
         all_crop_docs = list(col.find({"$and": clauses}).sort("arrivalDate", DESCENDING))
+        soft_warnings: list[str] = []
+        if all_crop_docs and variety:
+            v_compact = re.sub(r"[^a-z0-9]+", "", normalize_key(variety))
+            matched_var = [
+                d for d in all_crop_docs
+                if v_compact and v_compact in re.sub(r"[^a-z0-9]+", "", d.get("varietyKey", ""))
+            ]
+            if matched_var:
+                all_crop_docs = matched_var
+            else:
+                soft_warnings.append(
+                    f"No exact AGMARKNET variety match for '{variety}'; showing available reported varieties."
+                )
+        if all_crop_docs and grade:
+            g_compact = re.sub(r"[^a-z0-9]+", "", normalize_key(grade))
+            matched_grade = [
+                d for d in all_crop_docs
+                if g_compact and g_compact in re.sub(r"[^a-z0-9]+", "", d.get("gradeKey", ""))
+            ]
+            if matched_grade:
+                all_crop_docs = matched_grade
+            else:
+                soft_warnings.append(
+                    f"No exact AGMARKNET grade match for '{grade}'; showing available reported grades."
+                )
         if not all_crop_docs:
             return {
                 "matched": False,
@@ -1002,7 +1019,7 @@ def find_matching_mandi_markets(
 
         params = {**DEFAULT_MANDI_COST_PARAMS, **(cost_params or {})}
         per_market_distances = (cost_params or {}).get("marketDistances") or {}
-        warnings: list[str] = []
+        warnings: list[str] = list(soft_warnings)
         markets_out: list[dict[str, Any]] = []
         used_docs: list[dict[str, Any]] = []
 
