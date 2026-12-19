@@ -16,52 +16,131 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from pymongo import DESCENDING
 from pymongo.errors import PyMongoError
 
 from database.db import DatabaseConnectionError, get_db
-from services.mandi_directory import HUB_TIER_FACTOR, _fnv1a_32, normalize_mandi_key
+from services.mandi_directory import (
+    HUB_TIER_FACTOR,
+    PUBLISHED_MANDI_COORDINATES,
+    _fnv1a_32,
+    normalize_mandi_key,
+)
 from services.mandi_import_service import clean_text, normalize_key
+from utils.formatters import js_round, js_to_fixed
 
 logger = logging.getLogger(__name__)
 
 PRICE_UNIT = "INR/quintal"
 DEMO_TOOLTIP_TEXT = "Illustrative demo estimate, not a verified live mandi price."
+_IST = timezone(timedelta(hours=5, minutes=30))
 
-# Realistic Indian agricultural price baselines (INR per quintal)
+TRANSPORT_RATE_PER_KM = 20.0
+TRANSPORT_ROAD_FACTOR = 1.25
+TRANSPORT_MIN_LOCAL_KM = 8
+TRANSPORT_MIN_FALLBACK_KM = 12
+TRANSPORT_MAX_FALLBACK_KM = 140
+
+# Canonical Indian agricultural price baselines (INR per quintal) — aligned 1:1 with
+# backend/database/db.py SEED_CROPS, frontend src/data/cropsData.js, and src/services/marketPriceService.js
 CROP_PRICE_BASELINES: dict[str, dict[str, Any]] = {
-    "wheat": {"name": "Wheat", "ref": 2350, "range": (2150, 2650)},
-    "rice": {"name": "Rice (Paddy)", "ref": 2750, "range": (2200, 3400)},
-    "paddy": {"name": "Rice (Paddy)", "ref": 2750, "range": (2200, 3400)},
-    "tomato": {"name": "Tomato", "ref": 1800, "range": (1200, 2800)},
-    "onion": {"name": "Onion", "ref": 2100, "range": (1400, 3200)},
-    "potato": {"name": "Potato", "ref": 1550, "range": (1100, 2200)},
-    "soybean": {"name": "Soybean", "ref": 4650, "range": (4200, 5200)},
-    "cotton": {"name": "Cotton", "ref": 7800, "range": (6800, 9600)},
-    "groundnut": {"name": "Groundnut", "ref": 6500, "range": (5800, 7600)},
-    "maize": {"name": "Maize", "ref": 2250, "range": (1950, 2550)},
-    "chilli": {"name": "Chilli", "ref": 14200, "range": (11500, 17500)},
-    "red-chilli": {"name": "Red Chilli", "ref": 14200, "range": (11500, 17500)},
-    "gram": {"name": "Bengal Gram (Chana)", "ref": 5900, "range": (5200, 6800)},
-    "chana": {"name": "Bengal Gram (Chana)", "ref": 5900, "range": (5200, 6800)},
-    "tur": {"name": "Tur (Arhar)", "ref": 8400, "range": (7200, 9800)},
-    "arhar": {"name": "Tur (Arhar)", "ref": 8400, "range": (7200, 9800)},
-    "red-gram": {"name": "Red Gram", "ref": 8400, "range": (7200, 9800)},
-    "moong": {"name": "Moong (Green Gram)", "ref": 7900, "range": (7000, 8900)},
-    "urad": {"name": "Urad (Black Gram)", "ref": 7600, "range": (6800, 8600)},
-    "sugarcane": {"name": "Sugarcane", "ref": 340, "range": (310, 390)},
-    "turmeric": {"name": "Turmeric", "ref": 11800, "range": (9500, 14500)},
-    "banana": {"name": "Banana", "ref": 1750, "range": (1200, 2400)},
-    "mango": {"name": "Mango", "ref": 4500, "range": (3200, 6500)},
-    "mustard": {"name": "Mustard", "ref": 5650, "range": (5100, 6400)},
-    "jowar": {"name": "Jowar (Sorghum)", "ref": 3150, "range": (2750, 3650)},
-    "bajra": {"name": "Bajra (Pearl Millet)", "ref": 2550, "range": (2250, 2950)},
+    "wheat": {"name": "Wheat", "variety": "Lokwan", "ref": 2425, "range": (2280, 2620)},
+    "rice": {"name": "Rice (Paddy)", "variety": "Sona Masuri", "ref": 2320, "range": (2150, 2550)},
+    "paddy": {"name": "Rice (Paddy)", "variety": "BPT 5204", "ref": 2320, "range": (2150, 2550)},
+    "tomato": {"name": "Tomato", "variety": "Hybrid", "ref": 2100, "range": (1500, 2800)},
+    "onion": {"name": "Onion", "variety": "Red", "ref": 2680, "range": (2300, 3200)},
+    "potato": {"name": "Potato", "variety": "Jyoti", "ref": 1740, "range": (1520, 1980)},
+    "soybean": {"name": "Soybean", "variety": "JS-335", "ref": 4580, "range": (4320, 4880)},
+    "cotton": {"name": "Cotton", "variety": "Long Staple", "ref": 7800, "range": (6800, 9600)},
+    "groundnut": {"name": "Groundnut", "variety": "Kadiri-6", "ref": 6500, "range": (5800, 7600)},
+    "maize": {"name": "Maize", "variety": "Hybrid", "ref": 2250, "range": (1950, 2550)},
+    "chilli": {"name": "Chilli", "variety": "Teja", "ref": 14200, "range": (11500, 17500)},
+    "red-chilli": {"name": "Red Chilli", "variety": "Guntur Teja", "ref": 14200, "range": (11500, 17500)},
+    "gram": {"name": "Bengal Gram (Chana)", "variety": "Desi", "ref": 5900, "range": (5200, 6800)},
+    "bengal-gram": {"name": "Bengal Gram (Chana)", "variety": "Desi", "ref": 5900, "range": (5200, 6800)},
+    "chana": {"name": "Bengal Gram (Chana)", "variety": "Desi", "ref": 5900, "range": (5200, 6800)},
+    "tur": {"name": "Tur (Arhar)", "variety": "Red Gram", "ref": 8400, "range": (7200, 9800)},
+    "arhar": {"name": "Tur (Arhar)", "variety": "Red Gram", "ref": 8400, "range": (7200, 9800)},
+    "red-gram": {"name": "Red Gram", "variety": "LRG-41", "ref": 8400, "range": (7200, 9800)},
+    "moong": {"name": "Moong (Green Gram)", "variety": "Green Gram", "ref": 7900, "range": (7000, 8900)},
+    "urad": {"name": "Urad (Black Gram)", "variety": "Black Gram", "ref": 7600, "range": (6800, 8600)},
+    "sugarcane": {"name": "Sugarcane", "variety": "Co 86032", "ref": 340, "range": (310, 390)},
+    "turmeric": {"name": "Turmeric", "variety": "Nizamabad Bulb", "ref": 11800, "range": (9500, 14500)},
+    "banana": {"name": "Banana", "variety": "Grand Naine", "ref": 1750, "range": (1200, 2400)},
+    "mango": {"name": "Mango", "variety": "Banganapalli", "ref": 4500, "range": (3200, 6500)},
+    "mustard": {"name": "Mustard", "variety": "Yellow", "ref": 5650, "range": (5100, 6400)},
+    "jowar": {"name": "Jowar (Sorghum)", "variety": "White", "ref": 3150, "range": (2750, 3650)},
+    "bajra": {"name": "Bajra (Pearl Millet)", "variety": "Hybrid", "ref": 2550, "range": (2250, 2950)},
 }
 
-GENERIC_DEMO_BASELINE = {"name": "Generic Agricultural Commodity", "ref": 2450, "range": (2100, 2900)}
+GENERIC_DEMO_BASELINE = {"name": "Generic Agricultural Commodity", "variety": "Standard", "ref": 2450, "range": (2100, 2900)}
+
+
+def _ist_today_pair() -> tuple[str, str]:
+    now_ist = datetime.now(_IST).date()
+    return now_ist.isoformat(), now_ist.strftime("%d %b %Y")
+
+
+def _lookup_baseline_meta(crop: Optional[str]) -> Optional[dict[str, Any]]:
+    cid = normalize_key(str(crop or "")).replace(" ", "-")
+    baseline = CROP_PRICE_BASELINES.get(cid)
+    if not baseline and cid:
+        for k, v in CROP_PRICE_BASELINES.items():
+            if k in cid or cid in k:
+                baseline = v
+                break
+    return baseline
+
+
+def generate_deterministic_price_history(
+    crop: Optional[str],
+    modal_price: float,
+    min_bound: float,
+    max_bound: float,
+    state: Optional[str] = None,
+    district: Optional[str] = None,
+    market: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Build a deterministic 14-day historical + near-term trend series bounded in crop range."""
+    safe_modal = max(100.0, float(modal_price))
+    low_b = max(50.0, min(float(min_bound), safe_modal * 0.88))
+    high_b = max(safe_modal * 1.12, float(max_bound))
+    seed_base = f"hist||{normalize_mandi_key(state or '')}||{normalize_mandi_key(district or '')}||{normalize_mandi_key(market or '')}||{normalize_mandi_key(crop or 'generic')}"
+    today_ist = datetime.now(_IST).date()
+
+    offsets = [
+        (-14, "Day -14", "sample"),
+        (-10, "Day -10", "sample"),
+        (-7, "Day -7", "sample"),
+        (-3, "Day -3", "sample"),
+        (0, "Today", "sample"),
+        (3, "+3 Days", "estimate"),
+        (7, "+7 Days", "estimate"),
+        (14, "+14 Days", "estimate"),
+    ]
+    series: list[dict[str, Any]] = []
+    for day_offset, label, pt_type in offsets:
+        if day_offset == 0:
+            price = int(round(safe_modal / 10.0) * 10)
+        else:
+            h = _fnv1a_32(f"{seed_base}||{day_offset}")
+            wave = ((h % 101) - 50) / 1000.0  # -5% to +5%
+            raw = safe_modal * (1.0 + wave)
+            price = int(round(raw / 10.0) * 10)
+            price = int(min(high_b, max(low_b, price)))
+        price = max(100, price)
+        series.append({
+            "day": label,
+            "date": (today_ist + timedelta(days=day_offset)).isoformat(),
+            "price": price,
+            "modalPrice": price,
+            "type": pt_type,
+            "dataSourceClassification": "DEMO",
+        })
+    return series
 
 
 def _utc_now_iso() -> str:
@@ -83,15 +162,15 @@ def _resolve_crop_baseline(
     reference_price: Optional[float] = None,
     typical_range: Optional[list[float] | tuple[float, float]] = None,
 ) -> tuple[float, float, float, bool]:
-    """Return (ref_price, min_price, max_price, is_generic_estimate)."""
-    cid = normalize_key(str(crop or "")).replace(" ", "-")
-    # Check exact key, then substring match against known baselines
-    baseline = CROP_PRICE_BASELINES.get(cid)
-    if not baseline and cid:
-        for k, v in CROP_PRICE_BASELINES.items():
-            if k in cid or cid in k:
-                baseline = v
-                break
+    """Return (ref_price, min_price, max_price, is_generic_estimate).
+
+    Canonical CROP_PRICE_BASELINES entries take precedence over caller-supplied
+    reference_price so stale duplicated metadata cannot drift across views.
+    Custom/unknown crops still honor explicit reference_price when provided.
+    """
+    baseline = _lookup_baseline_meta(crop)
+    if baseline:
+        return float(baseline["ref"]), float(baseline["range"][0]), float(baseline["range"][1]), False
 
     safe_ref = _safe_positive_float(reference_price)
     if safe_ref is not None:
@@ -108,15 +187,112 @@ def _resolve_crop_baseline(
             max_p = round(safe_ref * 1.12, 2)
         return safe_ref, min_p, max(min_p + 10.0, max_p), False
 
-    if baseline:
-        return float(baseline["ref"]), float(baseline["range"][0]), float(baseline["range"][1]), False
-
     return (
         float(GENERIC_DEMO_BASELINE["ref"]),
         float(GENERIC_DEMO_BASELINE["range"][0]),
         float(GENERIC_DEMO_BASELINE["range"][1]),
         True,
     )
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    earth_km = 6371.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return js_to_fixed(2.0 * earth_km * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a))), 1)
+
+
+def _find_origin_coords(farmer_location: str) -> Optional[tuple[float, float]]:
+    loc_key = normalize_mandi_key(farmer_location)
+    if not loc_key:
+        return None
+    for entry in PUBLISHED_MANDI_COORDINATES:
+        m_short = normalize_mandi_key(
+            entry["market"].replace("APMC", "").replace("apmc", "").replace("Market Yard", "").replace("market yard", "")
+        )
+        if m_short and len(m_short) >= 4 and m_short in loc_key:
+            return float(entry["latitude"]), float(entry["longitude"])
+    for entry in PUBLISHED_MANDI_COORDINATES:
+        dt_key = normalize_mandi_key(entry["district"])
+        if dt_key and len(dt_key) >= 4 and dt_key in loc_key:
+            return float(entry["latitude"]), float(entry["longitude"])
+    return None
+
+
+def _find_dest_coords(market: dict[str, Any]) -> Optional[tuple[float, float]]:
+    lat = market.get("latitude")
+    lng = market.get("longitude")
+    try:
+        if lat is not None and lng is not None:
+            flat, flng = float(lat), float(lng)
+            if math.isfinite(flat) and math.isfinite(flng) and -90.0 <= flat <= 90.0 and -180.0 <= flng <= 180.0:
+                return flat, flng
+    except (TypeError, ValueError):
+        pass
+    mk = normalize_mandi_key(market.get("market") or market.get("name") or "")
+    if not mk:
+        return None
+    st = normalize_mandi_key(market.get("state") or "")
+    dt = normalize_mandi_key(market.get("district") or "")
+    for entry in PUBLISHED_MANDI_COORDINATES:
+        if normalize_mandi_key(entry["market"]) != mk:
+            continue
+        if st and normalize_mandi_key(entry["state"]) != st:
+            continue
+        if dt and normalize_mandi_key(entry["district"]) != dt:
+            continue
+        return float(entry["latitude"]), float(entry["longitude"])
+    for entry in PUBLISHED_MANDI_COORDINATES:
+        if normalize_mandi_key(entry["market"]) == mk:
+            return float(entry["latitude"]), float(entry["longitude"])
+    return None
+
+
+def resolve_distance_and_transport(
+    market: dict[str, Any],
+    farmer_location: str = "",
+) -> tuple[int, int]:
+    """Resolve consistent (distanceKm, transportCost) mirroring frontend distanceTransport.js 1:1."""
+    raw_dist = market.get("distanceKm")
+    distance_km: Optional[int] = None
+    try:
+        if raw_dist is not None and float(raw_dist) > 0 and math.isfinite(float(raw_dist)):
+            distance_km = int(round(float(raw_dist)))
+    except (TypeError, ValueError):
+        pass
+
+    raw_transport = market.get("transportCost")
+    existing_transport: Optional[int] = None
+    try:
+        if raw_transport is not None and float(raw_transport) >= 0 and math.isfinite(float(raw_transport)):
+            existing_transport = int(round(float(raw_transport)))
+    except (TypeError, ValueError):
+        pass
+
+    if distance_km is None:
+        origin = _find_origin_coords(farmer_location)
+        dest = _find_dest_coords(market)
+        if origin and dest:
+            straight_km = _haversine_km(origin[0], origin[1], dest[0], dest[1])
+            distance_km = max(TRANSPORT_MIN_LOCAL_KM, js_round(straight_km * TRANSPORT_ROAD_FACTOR))
+        else:
+            loc_key = normalize_mandi_key(farmer_location) or "default"
+            st_key = normalize_mandi_key(market.get("state") or "")
+            dt_key = normalize_mandi_key(market.get("district") or "")
+            mk_key = normalize_mandi_key(market.get("market") or market.get("name") or "") or "mandi"
+            span = TRANSPORT_MAX_FALLBACK_KM - TRANSPORT_MIN_FALLBACK_KM + 1
+            h = _fnv1a_32(f"{loc_key}||{st_key}||{dt_key}||{mk_key}")
+            distance_km = TRANSPORT_MIN_FALLBACK_KM + (h % span)
+
+    transport_cost = (
+        existing_transport
+        if existing_transport is not None
+        else int(round(distance_km * TRANSPORT_RATE_PER_KM))
+    )
+    return distance_km, transport_cost
 
 
 def generate_deterministic_demo_price(
@@ -166,6 +342,26 @@ def generate_deterministic_demo_price(
     # Absolute safety floor: never <= 0
     final_price = max(100, clamped)
 
+    # Internally consistent min <= modal <= max spread (deterministic 3%–8% band)
+    band_pct_low = 0.03 + ((h >> 4) % 51) / 1000.0
+    band_pct_high = 0.03 + ((h >> 9) % 51) / 1000.0
+    demo_min = max(100, min(final_price, int(round((final_price * (1.0 - band_pct_low)) / 10.0) * 10)))
+    demo_max = max(final_price, int(round((final_price * (1.0 + band_pct_high)) / 10.0) * 10))
+    available_qty = int(80 + ((h >> 6) % 871))  # 80..950 quintals
+    arrival_iso, arrival_display = _ist_today_pair()
+
+    baseline_meta = _lookup_baseline_meta(crop)
+    resolved_variety = clean_text(variety) or (baseline_meta["variety"] if baseline_meta else GENERIC_DEMO_BASELINE["variety"])
+    price_history = generate_deterministic_price_history(
+        crop=crop,
+        modal_price=final_price,
+        min_bound=min_p,
+        max_bound=max_p,
+        state=state,
+        district=district,
+        market=market,
+    )
+
     now_iso = _utc_now_iso()
     source_code = "demo_generic_estimate" if is_generic else "demo_crop_estimate"
     source_label = (
@@ -177,24 +373,28 @@ def generate_deterministic_demo_price(
     return {
         "crop": clean_text(crop) or "Commodity",
         "cropId": normalize_key(str(crop or "commodity")).replace(" ", "-"),
-        "variety": clean_text(variety) or None,
+        "variety": resolved_variety,
         "state": clean_text(state) or None,
         "district": clean_text(district) or None,
         "market": clean_text(market) or None,
         "pricePerQuintal": final_price,
-        "minPrice": None,
-        "maxPrice": None,
-        "modalPrice": None,
+        "minPrice": demo_min,
+        "maxPrice": demo_max,
+        "modalPrice": final_price,
+        "availableQuantityQuintals": available_qty,
+        "priceHistory": price_history,
         "priceUnit": PRICE_UNIT,
         "priceType": "DEMO",
+        "dataSourceClassification": "DEMO",
         "isActualPrice": False,
         "isDemoFallback": True,
         "isDemoPrice": True,
         "isGenericEstimate": is_generic,
         "priceSource": source_code,
         "source": source_label,
-        "priceDate": None,
-        "priceDateDisplay": None,
+        "arrivalDate": arrival_iso,
+        "priceDate": arrival_iso,
+        "priceDateDisplay": arrival_display,
         "generatedAt": now_iso,
         "disclaimer": DEMO_TOOLTIP_TEXT,
     }
@@ -267,6 +467,7 @@ def _find_actual_mandi_price(
             "modalPrice": modal,
             "priceUnit": PRICE_UNIT,
             "priceType": "REAL",
+            "dataSourceClassification": "REAL",
             "isActualPrice": True,
             "isDemoFallback": False,
             "isDemoPrice": False,

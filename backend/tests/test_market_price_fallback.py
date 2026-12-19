@@ -138,3 +138,144 @@ def test_batch_resolve_endpoint(fallback_client):
     assert len(prices) == 2
     assert prices[0]["priceType"] == "REAL"
     assert prices[1]["priceType"] == "DEMO"
+
+
+def test_demo_records_include_consistent_min_modal_max_qty_date_and_history():
+    empty_db = mongomock.MongoClient().db
+    target_crops = [
+        "tomato",
+        "onion",
+        "rice",
+        "paddy",
+        "cotton",
+        "maize",
+        "chilli",
+        "turmeric",
+        "groundnut",
+        "wheat",
+        "potato",
+        "soybean",
+    ]
+    seen_prices = set()
+    for crop in target_crops:
+        rec = resolve_market_price(
+            crop=crop,
+            state="Telangana",
+            district="Hyderabad",
+            market="Bowenpally Market Yard",
+            db=empty_db,
+        )
+        assert rec is not None
+        assert rec["dataSourceClassification"] == "DEMO"
+        assert rec["isGenericEstimate"] is False
+        assert rec["minPrice"] > 0
+        assert rec["minPrice"] <= rec["modalPrice"] <= rec["maxPrice"]
+        assert rec["pricePerQuintal"] == rec["modalPrice"]
+        assert rec["availableQuantityQuintals"] >= 80
+        assert rec["arrivalDate"]
+        assert rec["priceDateDisplay"]
+        assert rec["variety"]
+        assert len(rec["priceHistory"]) == 8
+        assert any(pt["day"] == "Today" and pt["price"] == rec["modalPrice"] for pt in rec["priceHistory"])
+        seen_prices.add(rec["modalPrice"])
+
+    # Different crops must yield distinct realistic prices
+    assert len(seen_prices) >= 9
+
+    # Same crop at different mandis must yield consistent deterministic prices
+    m1 = resolve_market_price(crop="chilli", state="Andhra Pradesh", district="Guntur", market="Guntur", db=empty_db)
+    m2 = resolve_market_price(crop="chilli", state="Andhra Pradesh", district="Guntur", market="Guntur", db=empty_db)
+    assert m1["modalPrice"] == m2["modalPrice"]
+    assert m1["minPrice"] == m2["minPrice"]
+    assert m1["maxPrice"] == m2["maxPrice"]
+    assert m1["availableQuantityQuintals"] == m2["availableQuantityQuintals"]
+
+
+def test_canonical_crop_baselines_and_stale_reference_cannot_override():
+    from database.db import SEED_CROPS
+    from services.market_price_service import CROP_PRICE_BASELINES, generate_deterministic_demo_price
+
+    seed_by_id = {c["id"]: c for c in SEED_CROPS}
+    for cid in ("rice", "onion", "potato", "soybean", "wheat", "tomato"):
+        assert CROP_PRICE_BASELINES[cid]["ref"] == seed_by_id[cid]["referencePricePerQuintal"]
+        assert list(CROP_PRICE_BASELINES[cid]["range"]) == seed_by_id[cid]["typicalRange"]
+
+    # Stale caller-supplied reference_price must NOT override canonical range for rice
+    stale_override = generate_deterministic_demo_price(
+        crop="rice",
+        state="Telangana",
+        district="Hyderabad",
+        market="Bowenpally Market Yard",
+        reference_price=9999,
+        typical_range=[9000, 11000],
+    )
+    assert 2150 <= stale_override["modalPrice"] <= 2550
+
+
+def test_gemini_context_enriches_actual_and_demo_markets_without_double_counting(fallback_client):
+    from routes.ai_routes import _build_verified_context
+    from services.market_price_service import resolve_distance_and_transport
+
+    _client, _db = fallback_client
+
+    # 1. Actual AGMARKNET crop (rice at Darsi APMC)
+    actual_ctx = _build_verified_context({
+        "cropInput": {
+            "cropId": "rice",
+            "location": "Ongole, Andhra Pradesh",
+            "state": "Andhra Pradesh",
+            "district": "Prakasam",
+            "quantity": 20,
+            "unit": "quintals",
+            "qualityGrade": "A",
+            "harvestDate": "2026-12-18",
+            "maxWaitDays": 5,
+            "storageAvailability": "basic",
+        }
+    })
+    assert len(actual_ctx["rankedMarkets"]) >= 1
+    am = actual_ctx["rankedMarkets"][0]
+    assert am["name"] == "Darsi APMC"
+    assert am["dataSourceClassification"] == "REAL"
+    assert am["crop"]
+    assert am["minPrice"] == 3000.0
+    assert am["maxPrice"] == 3250.0
+    assert am["modalPrice"] == 3200.0
+    assert am["priceUnit"] == "INR/quintal"
+    assert am["arrivalDate"] == "2026-12-19"
+    assert am["distanceKm"] == 60
+    assert am["transportCost"] == 1200
+    expected_non_transport = am["loadingCost"] + am["unloadingCost"] + am["marketFees"] + am["storageCost"] + am["spoilageLoss"] + am["otherCosts"]
+    assert am["totalExpenses"] == round(expected_non_transport + am["transportCost"])
+    assert am["netProceeds"] == round(am["grossRevenue"] - am["totalExpenses"])
+
+    # 2. Demo fallback crop (onion in Nashik)
+    demo_ctx = _build_verified_context({
+        "cropInput": {
+            "cropId": "onion",
+            "location": "Nashik, Maharashtra",
+            "quantity": 15,
+            "unit": "quintals",
+            "qualityGrade": "B",
+            "harvestDate": "2026-12-18",
+            "maxWaitDays": 5,
+            "storageAvailability": "basic",
+        }
+    })
+    assert len(demo_ctx["rankedMarkets"]) > 0
+    dm = demo_ctx["rankedMarkets"][0]
+    assert dm["dataSourceClassification"] == "DEMO"
+    assert dm["minPrice"] > 0
+    assert dm["minPrice"] <= dm["modalPrice"] <= dm["maxPrice"]
+    assert dm["availableQuantityQuintals"] >= 80
+    assert dm["arrivalDate"]
+    assert dm["distanceKm"] > 0
+    assert dm["transportCost"] == dm["distanceKm"] * 20
+    dm_non_transport = dm["loadingCost"] + dm["unloadingCost"] + dm["marketFees"] + dm["storageCost"] + dm["spoilageLoss"] + dm["otherCosts"]
+    assert dm["totalExpenses"] == round(dm_non_transport + dm["transportCost"])
+    assert dm["netProceeds"] == round(dm["grossRevenue"] - dm["totalExpenses"])
+
+    # 3. Distance resolver deterministic fallback for unmapped market
+    d1 = resolve_distance_and_transport({"state": "Andhra Pradesh", "district": "Unknown", "market": "Unknown Yard"}, "Nashik, Maharashtra")
+    d2 = resolve_distance_and_transport({"state": "Andhra Pradesh", "district": "Unknown", "market": "Unknown Yard"}, "Nashik, Maharashtra")
+    assert d1 == d2 and d1[0] > 0 and d1[1] == d1[0] * 20

@@ -16,7 +16,11 @@ from services.gemini_service import (
     explain_recommendation,
     is_gemini_configured,
 )
-from services.market_price_service import resolve_market_price
+from services.market_price_service import (
+    PRICE_UNIT,
+    resolve_distance_and_transport,
+    resolve_market_price,
+)
 from services.market_service import compare_markets_and_summarize
 from utils.formatters import api_error, api_success
 from utils.validators import VALID_LANGUAGES
@@ -67,6 +71,103 @@ def _build_verified_context(payload: dict) -> dict:
                 market=crop_input.get("market"),
                 include_demo_fallback=True,
             )
+        farmer_location = str(crop_input.get("location") or "").strip()
+        if not farmer_location:
+            farmer_location = ", ".join(
+                p for p in [crop_input.get("market"), crop_input.get("district"), crop_input.get("state")] if p
+            )
+
+        def _enrich_ranked_market(m: dict) -> dict:
+            is_actual = m.get("isActualPrice") is True and m.get("isDemoFallback") is not True
+            data_class = "REAL" if is_actual else "DEMO"
+            had_transport = (
+                isinstance(m.get("transportCost"), (int, float))
+                and m["transportCost"] >= 0
+            )
+            dist_km, transport_cost = resolve_distance_and_transport(m, farmer_location=farmer_location)
+
+            # Fill missing price details solely through centralized resolve_market_price()
+            min_p = m.get("minPrice")
+            max_p = m.get("maxPrice")
+            modal_p = m.get("modalPrice")
+            variety_val = m.get("variety")
+            avail_qty = m.get("availableQuantityQuintals")
+            arrival_date = m.get("arrivalDate") or m.get("priceDate")
+            if min_p is None or max_p is None or modal_p is None:
+                resolved_price = resolve_market_price(
+                    crop=m.get("commodityNormalized") or m.get("commodity") or comp["crop"]["id"],
+                    variety=variety_val or crop_input.get("variety"),
+                    state=m.get("state") or crop_input.get("state"),
+                    district=m.get("district") or crop_input.get("district"),
+                    market=m.get("market") or m.get("name"),
+                    include_demo_fallback=True,
+                )
+                if resolved_price:
+                    if not is_actual:
+                        min_p = min_p if min_p is not None else resolved_price.get("minPrice")
+                        max_p = max_p if max_p is not None else resolved_price.get("maxPrice")
+                        modal_p = modal_p if modal_p is not None else (m.get("pricePerQuintal") or resolved_price.get("modalPrice"))
+                        avail_qty = avail_qty if avail_qty is not None else resolved_price.get("availableQuantityQuintals")
+                        arrival_date = arrival_date or resolved_price.get("arrivalDate")
+                    variety_val = variety_val or resolved_price.get("variety")
+
+            total_expenses = float(m.get("totalExpenses") or 0)
+            net_proceeds = float(m.get("netProceeds") or 0)
+            net_per_quintal = float(m.get("netPerQuintal") or 0)
+            gross_revenue = float(m.get("grossRevenue") or 0)
+            qty_quintals = float(m.get("quantityQuintals") or 0)
+
+            # Incorporate resolved transport ONCE when raw record omitted it
+            if not had_transport and transport_cost > 0:
+                non_transport = (
+                    float(m.get("loadingCost") or 0)
+                    + float(m.get("unloadingCost") or 0)
+                    + float(m.get("marketFees") or 0)
+                    + float(m.get("storageCost") or 0)
+                    + float(m.get("spoilageLoss") or 0)
+                    + float(m.get("otherCosts") or 0)
+                )
+                total_expenses = round(non_transport + transport_cost)
+                net_proceeds = round(gross_revenue - total_expenses)
+                net_per_quintal = round(net_proceeds / qty_quintals) if qty_quintals > 0 else net_proceeds
+
+            return {
+                "rank": m["netRank"],
+                "name": m["name"],
+                "crop": m.get("commodityNormalized") or m.get("commodity") or comp["crop"]["name"],
+                "variety": variety_val,
+                "type": m["type"],
+                "distanceKm": dist_km,
+                "minPrice": min_p,
+                "maxPrice": max_p,
+                "modalPrice": modal_p if modal_p is not None else m.get("pricePerQuintal"),
+                "pricePerQuintal": m["pricePerQuintal"],
+                "priceUnit": m.get("priceUnit") or PRICE_UNIT,
+                "availableQuantityQuintals": avail_qty,
+                "arrivalDate": arrival_date,
+                "priceDate": arrival_date,
+                "priceType": data_class,
+                "dataSourceClassification": data_class,
+                "isActualPrice": is_actual,
+                "isDemoFallback": not is_actual,
+                "priceSource": m.get("priceSource") or m.get("dataSource"),
+                "dataSource": m.get("dataSource"),
+                "disclaimer": m.get("disclaimer"),
+                "grossRevenue": m["grossRevenue"],
+                "transportCost": transport_cost,
+                "loadingCost": m["loadingCost"],
+                "unloadingCost": m.get("unloadingCost", 0),
+                "marketFees": m["marketFees"],
+                "storageCost": m["storageCost"],
+                "otherCosts": m.get("otherCosts", 0),
+                "spoilagePct": m["spoilagePct"],
+                "spoilageLoss": m["spoilageLoss"],
+                "totalExpenses": total_expenses,
+                "netProceeds": net_proceeds,
+                "netPerQuintal": net_per_quintal,
+                "paymentSpeed": m["paymentSpeed"],
+            }
+
         return {
             "farmerInput": crop_input,
             "crop": {
@@ -80,36 +181,7 @@ def _build_verified_context(payload: dict) -> dict:
             },
             "dataSourceInfo": comp.get("dataSourceInfo"),
             "marketPriceFallback": market_price_fallback,
-            "rankedMarkets": [
-                {
-                    "rank": m["netRank"],
-                    "name": m["name"],
-                    "type": m["type"],
-                    "distanceKm": m["distanceKm"],
-                    "pricePerQuintal": m["pricePerQuintal"],
-                    "priceDate": m.get("priceDate"),
-                    "priceType": "REAL" if (m.get("isActualPrice") is True and m.get("isDemoFallback") is not True) else "DEMO",
-                    "isActualPrice": m.get("isActualPrice", False),
-                    "isDemoFallback": m.get("isDemoFallback", False),
-                    "priceSource": m.get("priceSource") or m.get("dataSource"),
-                    "dataSource": m.get("dataSource"),
-                    "disclaimer": m.get("disclaimer"),
-                    "grossRevenue": m["grossRevenue"],
-                    "transportCost": m["transportCost"],
-                    "loadingCost": m["loadingCost"],
-                    "unloadingCost": m.get("unloadingCost", 0),
-                    "marketFees": m["marketFees"],
-                    "storageCost": m["storageCost"],
-                    "otherCosts": m.get("otherCosts", 0),
-                    "spoilagePct": m["spoilagePct"],
-                    "spoilageLoss": m["spoilageLoss"],
-                    "totalExpenses": m["totalExpenses"],
-                    "netProceeds": m["netProceeds"],
-                    "netPerQuintal": m["netPerQuintal"],
-                    "paymentSpeed": m["paymentSpeed"],
-                }
-                for m in comp["markets"]
-            ],
+            "rankedMarkets": [_enrich_ranked_market(m) for m in comp["markets"]],
             "sellDecision": {
                 "action": decision["action"],
                 "headline": decision["headline"],
