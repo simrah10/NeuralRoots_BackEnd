@@ -190,3 +190,94 @@ def test_actual_prices_never_fabricated_distance_and_deterministic_demo_matches(
     p2 = compute_deterministic_demo_price(darsi, "wheat", 2425, [2280, 2620])
     assert p1 == p2
     assert 2280 <= p1 <= 2620
+
+
+def test_directory_filtering_get_options_cors_and_health(unified_client):
+    client, _db = unified_client
+
+    # Health includes real mandi count
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    hdata = health.get_json()["data"]
+    assert hdata["database"]["connected"] is True
+    assert hdata["mandiData"]["hasData"] is True
+    assert hdata["mandiData"]["totalRecords"] == 26
+
+    # State + district filtering
+    dist_res = client.get("/api/mandi/directory?state=Andhra%20Pradesh&district=Prakasam&includeUnmapped=true")
+    assert dist_res.status_code == 200
+    dd = dist_res.get_json()["data"]
+    assert {m["market"] for m in dd["markets"]} == {"Darsi APMC", "Maddipadu APMC", "Ongole"}
+    assert dd["counts"]["mapped"] == 2
+    assert dd["counts"]["unmapped"] == 1
+    assert dd["counts"]["actualPriceBacked"] == 2
+    assert dd["counts"]["directoryOnly"] == 1
+
+    # includeUnmapped=false excludes Maddipadu APMC
+    mapped_only = client.get("/api/mandi/directory?state=Andhra%20Pradesh&district=Prakasam&includeUnmapped=false")
+    assert mapped_only.status_code == 200
+    mo = mapped_only.get_json()["data"]
+    assert {m["market"] for m in mo["markets"]} == {"Darsi APMC", "Ongole"}
+    assert mo["counts"]["unmapped"] == 0
+
+    # Unknown state returns clean empty result (no crash, no fake data)
+    unknown = client.get("/api/mandi/directory?state=NonexistentState")
+    assert unknown.status_code == 200
+    assert unknown.get_json()["data"]["markets"] == []
+    assert unknown.get_json()["data"]["counts"]["total"] == 0
+
+    # GET & OPTIONS CORS checks for GitHub Pages and local Vite origins
+    allowed_origins = (
+        "https://simrah10.github.io",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    )
+    for origin in allowed_origins:
+        g_res = client.get("/api/mandi/directory?state=Telangana", headers={"Origin": origin})
+        assert g_res.status_code == 200
+        assert g_res.headers.get("Access-Control-Allow-Origin") == origin
+
+        o_res = client.open(
+            "/api/mandi/directory",
+            method="OPTIONS",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert o_res.status_code == 200
+        assert o_res.headers.get("Access-Control-Allow-Origin") == origin
+
+    # Disallowed origin must not receive ACAO header
+    evil_res = client.get("/api/mandi/directory", headers={"Origin": "https://evil.example.com"})
+    assert evil_res.status_code == 200
+    assert evil_res.headers.get("Access-Control-Allow-Origin") is None
+
+    # Mandi prices and market comparison agree on Darsi APMC real modal price
+    prices_res = client.get("/api/mandi/prices?crop=rice&state=Andhra%20Pradesh&district=Prakasam")
+    assert prices_res.status_code == 200
+    p_rows = prices_res.get_json()["data"]["prices"]
+    darsi_row = next(p for p in p_rows if p["market"] == "Darsi APMC")
+    assert darsi_row["modalPrice"] == 3200.0
+    assert darsi_row["hasCoordinates"] is True
+
+    cmp_res = client.post(
+        "/api/markets/compare",
+        json={
+            "cropInput": {
+                "location": "Prakasam, Andhra Pradesh",
+                "cropId": "rice",
+                "quantity": 20,
+                "unit": "quintals",
+                "qualityGrade": "A",
+                "harvestDate": "2026-12-18",
+                "maxWaitDays": 7,
+                "storageAvailability": "basic",
+            }
+        },
+    )
+    assert cmp_res.status_code == 200
+    cmp_best = cmp_res.get_json()["data"]["bestMarket"]
+    assert cmp_best["name"] == "Darsi APMC"
+    assert cmp_best["pricePerQuintal"] == 3200
+    assert cmp_best["isActualPrice"] is True
