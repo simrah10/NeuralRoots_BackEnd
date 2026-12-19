@@ -15,7 +15,9 @@ from services.gemini_service import (
     LANGUAGE_LABELS,
     NEURALROOTS_SYSTEM_INSTRUCTION,
     GeminiServiceError,
+    _TIMEOUT_ERRORS,
     _get_client,
+    _parse_json_object,
 )
 from utils.validators import (
     ALLOWED_AUDIO_EXTENSIONS,
@@ -129,7 +131,7 @@ def process_voice_question(
             )
 
         try:
-            parsed = json.loads(str(raw).strip())
+            parsed = _parse_json_object(str(raw))
             transcript = str(parsed.get("transcript") or "").strip()
             answer = str(parsed.get("answer") or "").strip()
         except ValueError:
@@ -153,13 +155,26 @@ def process_voice_question(
 
     except (VoiceValidationError, GeminiServiceError):
         raise
+    except _TIMEOUT_ERRORS as exc:
+        raise GeminiServiceError(
+            "Gemini voice processing timed out. Please try again or type your question.",
+            code="timeout",
+            status_code=504,
+        ) from exc
     except genai_errors.APIError as exc:
         status = getattr(exc, "code", 502) or 502
-        if status == 429:
+        msg_lower = str(exc).lower()
+        if status == 429 or "quota" in msg_lower or "rate" in msg_lower:
             raise GeminiServiceError(
                 "Gemini API quota reached. Please try typing your question or retry shortly.",
                 code="quota_exceeded",
                 status_code=429,
+            ) from exc
+        if status in (401, 403) or "api key" in msg_lower:
+            raise GeminiServiceError(
+                "Gemini API key is invalid or unauthorized.",
+                code="invalid_api_key",
+                status_code=503,
             ) from exc
         raise GeminiServiceError(
             "Unable to process voice recording with Gemini right now.",

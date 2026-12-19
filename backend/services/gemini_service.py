@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import socket
 from typing import Any, Optional
 
 from google import genai
@@ -11,6 +12,12 @@ from google.genai import types
 
 from config import Config
 
+try:
+    import httpx
+    _TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, socket.timeout, httpx.TimeoutException)
+except ImportError:
+    _TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
+
 logger = logging.getLogger(__name__)
 
 NEURALROOTS_SYSTEM_INSTRUCTION = (
@@ -18,6 +25,9 @@ NEURALROOTS_SYSTEM_INSTRUCTION = (
     "Understand farmers' questions and respond in simple, practical language. "
     "Help farmers compare markets, understand selling expenses and make informed selling decisions. "
     "Never invent market prices or guarantee profits. "
+    "Follow strict price source priority: (1) Real AGMARKNET market prices, (2) Actual MongoDB market prices, "
+    "(3) Clearly labelled DEMO fallback estimates. Whenever referencing a DEMO price, explicitly state it is an "
+    "illustrative demo estimate, not a verified live mandi price. "
     "Use only verified information supplied by the application. "
     "If information is missing, clearly say so."
 )
@@ -54,7 +64,11 @@ def _get_client() -> genai.Client:
             code="missing_api_key",
             status_code=503,
         )
-    return genai.Client(api_key=Config.GEMINI_API_KEY)
+    timeout_ms = max(5, int(Config.GEMINI_TIMEOUT_SECONDS or 25)) * 1000
+    return genai.Client(
+        api_key=Config.GEMINI_API_KEY,
+        http_options=types.HttpOptions(timeout=timeout_ms),
+    )
 
 
 def _language_directive(language: str) -> str:
@@ -105,7 +119,7 @@ def _generate_text(prompt: str, response_mime_type: Optional[str] = None) -> str
             code="api_error",
             status_code=502,
         ) from exc
-    except TimeoutError as exc:
+    except _TIMEOUT_ERRORS as exc:
         raise GeminiServiceError(
             "Gemini AI request timed out. Please try again.",
             code="timeout",
@@ -133,16 +147,31 @@ def answer_farmer_question(
     question: str,
     context_data: dict[str, Any],
     language: str = "en",
+    history: Optional[list[dict[str, str]]] = None,
 ) -> dict[str, Any]:
     """Answer a farmer's typed question grounded strictly in calculated market data."""
+    history_block = ""
+    if history:
+        trimmed = [
+            {"role": str(m.get("role", "user")), "text": str(m.get("text", ""))[:500]}
+            for m in history[-10:]
+            if isinstance(m, dict) and str(m.get("text", "")).strip()
+        ]
+        if trimmed:
+            history_block = (
+                "Recent conversation context:\n"
+                f"{json.dumps(trimmed, ensure_ascii=False, indent=2)}\n\n"
+            )
     prompt = (
         f"{_language_directive(language)}\n\n"
-        "Verified NeuralRoots application data (sample reference rates and Python-calculated numbers):\n"
+        "Verified NeuralRoots application data (AGMARKNET/MongoDB real rates or clearly marked DEMO fallback estimates, plus Python-calculated numbers):\n"
         f"{_build_context_block(context_data)}\n\n"
+        f"{history_block}"
         f"Farmer's question: {question}\n\n"
         "Instructions:\n"
         "- Answer clearly in 3-5 short sentences or bullet points.\n"
         "- Only use prices, expenses, distances, and net proceeds from the verified data above.\n"
+        "- If a price is marked DEMO / isDemoFallback=true, explicitly label it as an illustrative demo estimate, never a live mandi price.\n"
         "- Remind the farmer if future prices are estimates, never guarantees.\n"
         "- If the question asks for something not in the data, clearly say that information is missing."
     )
@@ -173,9 +202,7 @@ def analyze_market_comparison(
     )
     raw = _generate_text(prompt, response_mime_type="application/json")
     try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("Expected JSON object")
+        parsed = _parse_json_object(raw)
     except ValueError:
         parsed = {
             "summary": raw,
@@ -271,7 +298,7 @@ def _generate_json_contents(
             code="api_error",
             status_code=502,
         ) from exc
-    except TimeoutError as exc:
+    except _TIMEOUT_ERRORS as exc:
         raise GeminiServiceError(
             "Gemini AI request timed out. Please retry or continue filling the form manually.",
             code="timeout",
@@ -311,10 +338,11 @@ INTERVIEW_SYSTEM_INSTRUCTION = (
     "1. Ask ONLY ONE question at a time. Never bundle two unrelated questions together. "
     "2. Understand English, Hindi, Telugu, and mixed-language (Hinglish/Tenglish) answers naturally. "
     "3. Extract ONLY facts explicitly stated by the farmer—NEVER invent or guess missing values, units, dates, grades, or prices. "
-    "4. Never re-ask a field that is already filled unless the farmer wants to change it or the value is unclear/invalid. "
-    "5. When all required fields are filled and optional fields are either answered or skipped, summarize every collected detail clearly and ask: "
+    "4. Never invent live market prices. Only mention a market price if supplied in Verified Market Price Context; if marked DEMO, clearly describe it as an illustrative demo estimate, never a live mandi price or guaranteed selling price. "
+    "5. Never re-ask a field that is already filled unless the farmer wants to change it or the value is unclear/invalid. "
+    "6. When all required fields are filled and optional fields are either answered or skipped, summarize every collected detail clearly (and mention the grounded market price reference if provided, clearly flagging DEMO vs REAL) and ask: "
     "'Are these details correct? Shall I proceed with market comparison?' (localized naturally to the requested language). "
-    "6. Keep replies short (1-3 simple sentences) and farmer-friendly, suitable for speaking aloud via text-to-speech."
+    "7. Keep replies short (1-3 simple sentences) and farmer-friendly, suitable for speaking aloud via text-to-speech."
 )
 
 
@@ -379,6 +407,7 @@ def generate_interview_turn(
     audio_bytes: Optional[bytes] = None,
     audio_mime_type: Optional[str] = None,
     validation_feedback: Optional[list[str]] = None,
+    market_price_preview: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Process one farmer text or voice turn with Gemini and return structured extraction + next question."""
     lang_label = LANGUAGE_LABELS.get(language, "English")
@@ -404,6 +433,11 @@ def generate_interview_turn(
     )
     if validation_feedback:
         instructions += f"Validation notes from previous turn: {json.dumps(validation_feedback, ensure_ascii=False)}\n\n"
+    if market_price_preview:
+        instructions += (
+            "Verified Market Price Context (from NeuralRoots market_price_service; cite ONLY when summarizing, never invent prices, and always label DEMO prices as illustrative demo estimates):\n"
+            f"{json.dumps(market_price_preview, ensure_ascii=False, indent=2)}\n\n"
+        )
 
     if has_audio:
         instructions += (

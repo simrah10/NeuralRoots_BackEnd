@@ -1,0 +1,224 @@
+"""Tests covering Gemini SDK timeout, error handling, context retention, market price grounding, and duplicate submission protection."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import mongomock
+import pytest
+from google.genai import errors as genai_errors
+
+from app import create_app
+from config import Config
+from database.db import set_db_override
+from services import gemini_service
+from services.mandi_import_service import import_mandi_csv_to_db
+
+CSV_PATH = Path(__file__).resolve().parent.parent / "data" / "agmarknet_mandi_prices.csv"
+
+
+@pytest.fixture()
+def gemini_env(monkeypatch):
+    mongo_client = mongomock.MongoClient()
+    db = mongo_client["neuralroots_gemini_activation"]
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", "test-activation-secret-key")
+    monkeypatch.setattr(Config, "GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(Config, "GEMINI_TIMEOUT_SECONDS", 17)
+    app = create_app({"TESTING": True}, db_override=db)
+    import_mandi_csv_to_db(CSV_PATH, db)
+    with app.test_client() as client:
+        yield client, db
+    set_db_override(None)
+
+
+def test_status_returns_model_without_exposing_api_key(gemini_env):
+    client, _db = gemini_env
+    res = client.get("/api/assistant/status")
+    assert res.status_code == 200
+    raw_text = res.get_data(as_text=True)
+    assert "test-activation-secret-key" not in raw_text
+    data = res.get_json()["data"]
+    assert data["configured"] is True
+    assert data["model"] == "gemini-2.5-flash"
+    assert data["features"]["cropSession"] is True
+
+
+def test_get_client_applies_configured_timeout_ms(gemini_env):
+    _client, _db = gemini_env
+    cli = gemini_service._get_client()
+    assert cli._api_client._http_options.timeout == 17000
+
+
+def test_timeout_and_fenced_json_handling(gemini_env, monkeypatch):
+    client, _db = gemini_env
+
+    # Timeout returns graceful 504 with manualFormAvailable
+    class TimeoutModels:
+        def generate_content(self, model, contents, config):
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=TimeoutModels()))
+    res = client.post("/api/assistant/crop-session/start", json={"language": "hi"})
+    assert res.status_code == 504
+    body = res.get_json()
+    assert body["details"]["code"] == "timeout"
+    assert body["details"]["manualFormAvailable"] is True
+
+    # Markdown-fenced JSON in analyze_market_comparison parses cleanly
+    class FencedModels:
+        def generate_content(self, model, contents, config):
+            return SimpleNamespace(
+                text='```json\n{"summary": "Ok", "recommendationReason": "Net best", "expenseInsight": "Fees", "sellingConsiderations": "Est only"}\n```'
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=FencedModels()))
+    a_res = client.post(
+        "/api/assistant/analyze",
+        json={
+            "cropInput": {
+                "cropId": "wheat",
+                "location": "Nashik, Maharashtra",
+                "quantity": 10,
+                "unit": "quintals",
+                "qualityGrade": "A",
+                "harvestDate": "2026-12-18",
+                "maxWaitDays": 5,
+                "storageAvailability": "basic",
+            },
+            "language": "en",
+        },
+    )
+    assert a_res.status_code == 200
+    assert a_res.get_json()["data"]["analysis"]["summary"] == "Ok"
+
+
+def test_chat_passes_history_and_demo_market_price_fallback(gemini_env, monkeypatch):
+    client, _db = gemini_env
+    captured = {}
+
+    class CaptureModels:
+        def generate_content(self, model, contents, config):
+            captured["contents"] = contents
+            return SimpleNamespace(text="Demo estimate is illustrative only.")
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=CaptureModels()))
+    res = client.post(
+        "/api/assistant/chat",
+        json={
+            "question": "What about my wheat price?",
+            "language": "en",
+            "history": [
+                {"role": "user", "text": "My farm is in Nashik."},
+                {"role": "assistant", "text": "Noted Nashik."},
+            ],
+            "cropInput": {
+                "cropId": "wheat",
+                "location": "Nashik, Maharashtra",
+                "quantity": 15,
+                "unit": "quintals",
+                "qualityGrade": "B",
+                "harvestDate": "2026-12-18",
+                "maxWaitDays": 3,
+                "storageAvailability": "none",
+            },
+        },
+    )
+    assert res.status_code == 200
+    assert "My farm is in Nashik." in captured["contents"]
+    assert "marketPriceFallback" in captured["contents"]
+    assert '"priceType": "DEMO"' in captured["contents"]
+
+
+def test_crop_session_includes_market_price_preview_and_blocks_duplicate_submit(gemini_env, monkeypatch):
+    client, db = gemini_env
+    captured_prompts = []
+    scripted = [
+        {
+            "reply": "Namaste! Which crop do you want to sell?",
+            "speechText": "Namaste! Which crop do you want to sell?",
+            "askedStep": "crop",
+        },
+        {
+            "transcript": "I have 20 quintals of rice in Prakasam, Andhra Pradesh, Darsi APMC, harvested 2026-12-18, sell today, no storage, Grade A",
+            "detectedLanguage": "en",
+            "extractedFields": {
+                "cropId": "rice",
+                "cropName": "Rice",
+                "quantity": 20,
+                "unit": "quintals",
+                "state": "Andhra Pradesh",
+                "district": "Prakasam",
+                "market": "Darsi APMC",
+                "harvestStatus": "harvested",
+                "harvestDate": "2026-12-18",
+                "sellTimeline": "today",
+                "maxWaitDays": 0,
+                "storageAvailability": "none",
+                "qualityGrade": "A",
+            },
+            "correctionFields": ["cropId", "cropName"],
+            "skippedOptionalFields": [],
+            "needsClarification": False,
+            "clarificationField": None,
+            "confirmationIntent": "none",
+            "reply": "Summary ready. Are these details correct?",
+            "speechText": "Summary ready. Are these details correct?",
+            "askedStep": "confirm",
+        },
+    ]
+    idx = {"i": 0}
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            captured_prompts.append(contents)
+            out = scripted[idx["i"]]
+            idx["i"] += 1
+            return SimpleNamespace(text=json.dumps(out))
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=FakeModels()))
+
+    # Start with wheat -> DEMO fallback preview attached
+    s_demo = client.post(
+        "/api/assistant/crop-session/start",
+        json={"language": "en", "initialFormData": {"cropId": "wheat"}},
+    ).get_json()["data"]
+    assert s_demo["marketPricePreview"]["priceType"] == "DEMO"
+    assert s_demo["marketPricePreview"]["pricePerQuintal"] > 0
+
+    # Real AGMARKNET crop session -> REAL preview + duplicate confirm guard
+    sid = s_demo["sessionId"]
+    msg = client.post(
+        "/api/assistant/crop-session/message",
+        json={"sessionId": sid, "message": "rice 20q Prakasam AP Darsi APMC"},
+    )
+    assert msg.status_code == 200
+    md = msg.get_json()["data"]
+    assert md["marketPricePreview"]["priceType"] == "REAL"
+    assert md["marketPricePreview"]["pricePerQuintal"] == 3200.0
+    assert "Verified Market Price Context" in captured_prompts[1]
+
+    first = client.post(f"/api/assistant/crop-session/{sid}/confirm", json={"confirmed": True})
+    assert first.status_code == 201
+    assert db["farmers"].count_documents({}) == 1
+
+    # Duplicate confirm must NOT create a second farmer/submission record
+    second = client.post(f"/api/assistant/crop-session/{sid}/confirm", json={"confirmed": True})
+    assert second.status_code == 409
+    assert second.get_json()["details"]["code"] == "already_submitted"
+    assert db["farmers"].count_documents({}) == 1
+    assert db["crops"].count_documents({"recordType": "submission"}) == 1
+
+
+def test_rate_limit_error_returns_429(gemini_env, monkeypatch):
+    client, _db = gemini_env
+
+    class QuotaModels:
+        def generate_content(self, model, contents, config):
+            raise genai_errors.APIError(429, {"error": {"message": "Quota exceeded"}})
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=QuotaModels()))
+    res = client.post("/api/assistant/crop-session/start", json={"language": "te"})
+    assert res.status_code == 429
+    assert res.get_json()["details"]["code"] == "quota_exceeded"

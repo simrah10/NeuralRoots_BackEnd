@@ -23,6 +23,7 @@ from services.gemini_service import (
 )
 from services.mandi_import_service import clean_text, normalize_commodity, normalize_key, parse_arrival_date
 from services.mandi_service import get_mandi_commodities, get_mandi_locations
+from services.market_price_service import resolve_market_price
 from services.market_service import (
     compare_markets_and_summarize,
     get_all_crops,
@@ -666,6 +667,25 @@ def _apply_validated_extractions(
     return list(dict.fromkeys(updated_keys)), feedback
 
 
+def _get_market_price_preview(fields: dict[str, Any], db=None) -> Optional[dict[str, Any]]:
+    """Resolve grounded market price preview (AGMARKNET -> MongoDB -> DEMO fallback)."""
+    crop_probe = fields.get("cropId") or fields.get("cropName")
+    if not crop_probe:
+        return None
+    try:
+        return resolve_market_price(
+            crop=str(crop_probe),
+            variety=fields.get("variety"),
+            state=fields.get("state"),
+            district=fields.get("district"),
+            market=fields.get("market"),
+            include_demo_fallback=True,
+            db=db,
+        )
+    except Exception:
+        return None
+
+
 def _serialize_session(doc: dict[str, Any], db=None) -> dict[str, Any]:
     fields = doc.get("collectedFields") or dict(_EMPTY_FIELDS)
     skipped = list(doc.get("skippedOptionalFields") or [])
@@ -676,6 +696,7 @@ def _serialize_session(doc: dict[str, Any], db=None) -> dict[str, Any]:
     last_assistant = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
     language = doc.get("language") or "en"
     tts = _build_tts(last_assistant.get("speechText") or last_assistant.get("text", ""), language) if last_assistant else None
+    market_price_preview = _get_market_price_preview(fields, db=db)
 
     return {
         "sessionId": doc["sessionId"],
@@ -687,6 +708,7 @@ def _serialize_session(doc: dict[str, Any], db=None) -> dict[str, Any]:
         "formFields": form_fields,
         "submission": submission_info,
         "progress": progress,
+        "marketPricePreview": market_price_preview,
         "suggestedMarkets": _get_suggested_markets(fields, db=db),
         "messages": messages,
         "lastReply": last_assistant,
@@ -867,6 +889,7 @@ def send_crop_session_message(
     prev_progress = _compute_progress(fields, skipped_optional)
     crop_catalog, valid_map = _build_crop_catalog(db=target_db)
     suggested_markets = _get_suggested_markets(fields, db=target_db)
+    market_price_preview = _get_market_price_preview(fields, db=target_db)
     manual_fields = [k for k, v in field_sources.items() if v == "manual"]
 
     # Real Gemini call (never mocked or hardcoded)
@@ -887,6 +910,7 @@ def send_crop_session_message(
         audio_bytes=payload_bytes,
         audio_mime_type=norm_mime,
         validation_feedback=doc.get("validationFeedback") or [],
+        market_price_preview=market_price_preview,
     )
 
     updated_keys, validation_feedback = _apply_validated_extractions(
@@ -1066,6 +1090,16 @@ def confirm_and_submit_crop_session(
 
     if not doc:
         raise LookupError(f"Crop interview session '{sid}' not found.")
+
+    if doc.get("status") == "submitted":
+        return {
+            "submitted": False,
+            "alreadySubmitted": True,
+            "sessionId": sid,
+            "submissionId": doc.get("submissionId"),
+            "comparisonId": doc.get("comparisonId"),
+            "session": _serialize_session(doc, db=target_db),
+        }
 
     if not confirmed and doc.get("status") != "confirmed":
         raise ValueError("Farmer confirmation is required before submitting crop details.")

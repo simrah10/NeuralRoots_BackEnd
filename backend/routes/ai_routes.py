@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, request
 from pymongo import DESCENDING
 
+from config import Config
 from database.db import get_db, serialize_doc
 from services.calculation_service import evaluate_sell_decision
 from services.gemini_service import (
@@ -15,6 +16,7 @@ from services.gemini_service import (
     explain_recommendation,
     is_gemini_configured,
 )
+from services.market_price_service import resolve_market_price
 from services.market_service import compare_markets_and_summarize
 from utils.formatters import api_error, api_success
 from utils.validators import VALID_LANGUAGES
@@ -55,6 +57,16 @@ def _build_verified_context(payload: dict) -> dict:
         comp = compare_markets_and_summarize(crop_input, wait_days=0, save_history=False)
         best = comp["bestMarket"]
         decision = evaluate_sell_decision(best, comp["crop"], crop_input) if best else None
+        market_price_fallback = None
+        if not comp["markets"] or not any(m.get("isActualPrice") is True and not m.get("isDemoFallback") for m in comp["markets"]):
+            market_price_fallback = resolve_market_price(
+                crop=crop_input.get("cropId"),
+                variety=crop_input.get("variety"),
+                state=crop_input.get("state"),
+                district=crop_input.get("district"),
+                market=crop_input.get("market"),
+                include_demo_fallback=True,
+            )
         return {
             "farmerInput": crop_input,
             "crop": {
@@ -67,6 +79,7 @@ def _build_verified_context(payload: dict) -> dict:
                 "tip": comp["crop"]["tip"],
             },
             "dataSourceInfo": comp.get("dataSourceInfo"),
+            "marketPriceFallback": market_price_fallback,
             "rankedMarkets": [
                 {
                     "rank": m["netRank"],
@@ -75,8 +88,12 @@ def _build_verified_context(payload: dict) -> dict:
                     "distanceKm": m["distanceKm"],
                     "pricePerQuintal": m["pricePerQuintal"],
                     "priceDate": m.get("priceDate"),
+                    "priceType": "REAL" if (m.get("isActualPrice") is True and m.get("isDemoFallback") is not True) else "DEMO",
                     "isActualPrice": m.get("isActualPrice", False),
+                    "isDemoFallback": m.get("isDemoFallback", False),
+                    "priceSource": m.get("priceSource") or m.get("dataSource"),
                     "dataSource": m.get("dataSource"),
+                    "disclaimer": m.get("disclaimer"),
                     "grossRevenue": m["grossRevenue"],
                     "transportCost": m["transportCost"],
                     "loadingCost": m["loadingCost"],
@@ -110,6 +127,7 @@ def ai_status():
     return api_success({
         "configured": configured,
         "provider": "google_gemini",
+        "model": Config.GEMINI_MODEL,
         "manualFormAvailable": True,
         "features": {
             "chat": configured,
@@ -150,9 +168,16 @@ def assistant_chat():
     if language not in VALID_LANGUAGES:
         language = "en"
 
+    history = payload.get("history") if isinstance(payload.get("history"), list) else None
+
     try:
         context_data = _build_verified_context(payload)
-        result = answer_farmer_question(question=question, context_data=context_data, language=language)
+        result = answer_farmer_question(
+            question=question,
+            context_data=context_data,
+            language=language,
+            history=history,
+        )
         crop_id = (payload.get("cropInput") or {}).get("cropId") if isinstance(payload.get("cropInput"), dict) else None
         chat_id = save_chat_history(
             question=question,

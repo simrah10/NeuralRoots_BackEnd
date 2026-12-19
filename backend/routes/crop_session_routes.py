@@ -157,6 +157,17 @@ def confirm_session(session_id: str):
     except ValueError as exc:
         return api_error(str(exc), 400)
 
+    if result.get("alreadySubmitted"):
+        return api_error(
+            "This crop interview session has already been submitted.",
+            409,
+            details={
+                "code": "already_submitted",
+                "submissionId": result.get("submissionId"),
+                "comparisonId": result.get("comparisonId"),
+            },
+        )
+
     if not result["submitted"]:
         return api_error(
             "Some required details must be completed or confirmed before market comparison.",
