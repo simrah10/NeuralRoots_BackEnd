@@ -222,3 +222,148 @@ def test_rate_limit_error_returns_429(gemini_env, monkeypatch):
     res = client.post("/api/assistant/crop-session/start", json={"language": "te"})
     assert res.status_code == 429
     assert res.get_json()["details"]["code"] == "quota_exceeded"
+
+
+def test_upstream_400_bad_request_preserves_details_and_logs_without_secrets(gemini_env, monkeypatch, caplog):
+    import logging
+
+    client, _db = gemini_env
+
+    class BadPayloadModels:
+        def generate_content(self, model, contents, config):
+            raise genai_errors.APIError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Invalid field value test-activation-secret-key and AIzaSyDummyLeak123456789",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.BadRequest",
+                                "fieldViolations": [
+                                    {
+                                        "field": "generationConfig.responseMimeType",
+                                        "description": "Unsupported value",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                },
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=BadPayloadModels()))
+    with caplog.at_level(logging.ERROR, logger="services.gemini_service"):
+        res = client.post("/api/assistant/crop-session/start", json={"language": "en"})
+
+    assert res.status_code == 502
+    raw = res.get_data(as_text=True)
+    assert "test-activation-secret-key" not in raw
+    assert "AIzaSyDummyLeak123456789" not in raw
+    details = res.get_json()["details"]
+    assert details["code"] == "invalid_request"
+    assert details["upstreamStatus"] == 400
+    assert details["upstreamErrorStatus"] == "INVALID_ARGUMENT"
+    assert details["fieldViolations"] == [
+        {"field": "generationConfig.responseMimeType", "description": "Unsupported value"}
+    ]
+    assert details["manualFormAvailable"] is True
+    assert any(
+        "http_status=400" in r.getMessage() and "test-activation-secret-key" not in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_upstream_400_api_key_reason_vs_casual_mention_vs_restricted_vs_404(gemini_env, monkeypatch):
+    client, _db = gemini_env
+
+    # 1. Exact Google ErrorInfo reason API_KEY_INVALID -> 503 invalid_api_key
+    class InvalidKeyModels:
+        def generate_content(self, model, contents, config):
+            raise genai_errors.APIError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "API key not valid. Please pass a valid API key.",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "API_KEY_INVALID",
+                            }
+                        ],
+                    }
+                },
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=InvalidKeyModels()))
+    r1 = client.post("/api/assistant/crop-session/start", json={"language": "en"})
+    assert r1.status_code == 503
+    assert r1.get_json()["details"]["code"] == "invalid_api_key"
+    assert r1.get_json()["details"]["upstreamReason"] == "API_KEY_INVALID"
+
+    # 2. Casual mention of "api key" in a non-auth 400 -> 502 invalid_request (NOT misreported as invalid key)
+    class CasualMentionModels:
+        def generate_content(self, model, contents, config):
+            raise genai_errors.APIError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Request parameter conflict unrelated to api key metadata.",
+                    }
+                },
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=CasualMentionModels()))
+    r2 = client.post("/api/assistant/crop-session/start", json={"language": "en"})
+    assert r2.status_code == 502
+    assert r2.get_json()["details"]["code"] == "invalid_request"
+
+    # 3. 403 / API_KEY_HTTP_REFERRER_BLOCKED -> 503 api_key_restricted
+    class RestrictedModels:
+        def generate_content(self, model, contents, config):
+            raise genai_errors.APIError(
+                403,
+                {
+                    "error": {
+                        "code": 403,
+                        "status": "PERMISSION_DENIED",
+                        "message": "Requests from referer are blocked.",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "API_KEY_HTTP_REFERRER_BLOCKED",
+                            }
+                        ],
+                    }
+                },
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=RestrictedModels()))
+    r3 = client.post("/api/assistant/crop-session/start", json={"language": "en"})
+    assert r3.status_code == 503
+    assert r3.get_json()["details"]["code"] == "api_key_restricted"
+    assert r3.get_json()["details"]["upstreamReason"] == "API_KEY_HTTP_REFERRER_BLOCKED"
+
+    # 4. 404 NOT_FOUND -> 502 model_not_found
+    class NotFoundModels:
+        def generate_content(self, model, contents, config):
+            raise genai_errors.APIError(
+                404,
+                {
+                    "error": {
+                        "code": 404,
+                        "status": "NOT_FOUND",
+                        "message": "models/gemini-2.5-flash is not found",
+                    }
+                },
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=NotFoundModels()))
+    r4 = client.post("/api/assistant/crop-session/start", json={"language": "en"})
+    assert r4.status_code == 502
+    assert r4.get_json()["details"]["code"] == "model_not_found"

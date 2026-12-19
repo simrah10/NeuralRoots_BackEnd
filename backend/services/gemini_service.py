@@ -45,11 +45,231 @@ LANGUAGE_LABELS = {
 class GeminiServiceError(Exception):
     """Structured error raised when Gemini cannot complete a request."""
 
-    def __init__(self, message: str, code: str = "ai_unavailable", status_code: int = 503):
+    def __init__(
+        self,
+        message: str,
+        code: str = "ai_unavailable",
+        status_code: int = 503,
+        *,
+        upstream_status: Optional[int] = None,
+        upstream_error_status: Optional[str] = None,
+        upstream_reason: Optional[str] = None,
+        upstream_message: Optional[str] = None,
+        field_violations: Optional[list[dict[str, str]]] = None,
+    ):
         super().__init__(message)
         self.message = message
         self.code = code
         self.status_code = status_code
+        self.upstream_status = upstream_status
+        self.upstream_error_status = upstream_error_status
+        self.upstream_reason = upstream_reason
+        self.upstream_message = upstream_message
+        self.field_violations = field_violations or []
+
+    def to_sanitized_details(self) -> dict[str, Any]:
+        """Return safe, non-sensitive upstream metadata for API error responses."""
+        details: dict[str, Any] = {}
+        if self.upstream_status is not None:
+            details["upstreamStatus"] = self.upstream_status
+        if self.upstream_error_status:
+            details["upstreamErrorStatus"] = self.upstream_error_status
+        if self.upstream_reason:
+            details["upstreamReason"] = self.upstream_reason
+        if self.upstream_message:
+            details["upstreamMessage"] = self.upstream_message
+        if self.field_violations:
+            details["fieldViolations"] = self.field_violations
+        return details
+
+
+_API_KEY_INVALID_REASONS = frozenset({
+    "API_KEY_INVALID",
+    "API_KEY_EXPIRED",
+    "API_KEY_REVOKED",
+    "API_KEY_NOT_FOUND",
+})
+_API_KEY_RESTRICTED_REASONS = frozenset({
+    "API_KEY_HTTP_REFERRER_BLOCKED",
+    "API_KEY_IP_ADDRESS_BLOCKED",
+    "API_KEY_ANDROID_APP_BLOCKED",
+    "API_KEY_IOS_APP_BLOCKED",
+    "API_KEY_SERVICE_BLOCKED",
+    "SERVICE_DISABLED",
+})
+
+
+def _sanitize_upstream_text(raw: Any, max_len: int = 360) -> str:
+    """Redact API keys, tokens, and query secrets before logging or returning text."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    configured_key = Config.GEMINI_API_KEY
+    if configured_key and len(configured_key) >= 6:
+        text = text.replace(configured_key, "[REDACTED]")
+    text = re.sub(r"AIza[0-9A-Za-z_-]{10,}", "[REDACTED_KEY]", text)
+    text = re.sub(r"AQ\.[0-9A-Za-z._-]{10,}", "[REDACTED_KEY]", text)
+    text = re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(Bearer\s+)[^\s\"']+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    if len(text) > max_len:
+        text = text[: max_len - 3] + "..."
+    return text
+
+
+def _extract_google_api_error_info(exc: genai_errors.APIError) -> dict[str, Any]:
+    """Extract structured HTTP status, RPC status, ErrorInfo reason, message, and field violations."""
+    raw_code = getattr(exc, "code", None)
+    try:
+        http_status = int(raw_code) if raw_code is not None else 502
+    except (TypeError, ValueError):
+        http_status = 502
+
+    raw_status = getattr(exc, "status", None)
+    google_status = _sanitize_upstream_text(raw_status, max_len=80) if raw_status else None
+
+    raw_message = getattr(exc, "message", None) or str(exc)
+    google_message = _sanitize_upstream_text(raw_message)
+
+    details_payload = getattr(exc, "details", None)
+    error_obj = details_payload.get("error", {}) if isinstance(details_payload, dict) else {}
+    if not isinstance(error_obj, dict):
+        error_obj = {}
+
+    if not google_status and error_obj.get("status"):
+        google_status = _sanitize_upstream_text(error_obj["status"], max_len=80)
+    if error_obj.get("message"):
+        google_message = _sanitize_upstream_text(error_obj["message"])
+
+    error_reason: Optional[str] = None
+    field_violations: list[dict[str, str]] = []
+    rpc_details = error_obj.get("details")
+    if isinstance(rpc_details, list):
+        for item in rpc_details:
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("@type") or "")
+            if "ErrorInfo" in item_type and not error_reason and item.get("reason"):
+                error_reason = _sanitize_upstream_text(item["reason"], max_len=100)
+            if "BadRequest" in item_type and isinstance(item.get("fieldViolations"), list):
+                for violation in item["fieldViolations"][:10]:
+                    if not isinstance(violation, dict):
+                        continue
+                    field_violations.append({
+                        "field": _sanitize_upstream_text(violation.get("field", ""), max_len=120),
+                        "description": _sanitize_upstream_text(violation.get("description", ""), max_len=240),
+                    })
+
+    return {
+        "http_status": http_status,
+        "google_status": google_status,
+        "reason": error_reason,
+        "message": google_message,
+        "field_violations": field_violations,
+    }
+
+
+def map_gemini_api_error(
+    exc: genai_errors.APIError,
+    operation: str = "generate_content",
+    manual_fallback_hint: str = "",
+) -> GeminiServiceError:
+    """Log the sanitized original Google API error and map it accurately without misreporting 400s."""
+    info = _extract_google_api_error_info(exc)
+    http_status = info["http_status"]
+    google_status = info["google_status"] or ""
+    reason = info["reason"] or ""
+    message = info["message"] or ""
+    field_violations = info["field_violations"]
+    msg_lower = message.lower()
+
+    logger.error(
+        "Google Gemini APIError | op=%s | model=%s | http_status=%s | google_status=%s | reason=%s | message=%s | field_violations=%s",
+        operation,
+        Config.GEMINI_MODEL,
+        http_status,
+        google_status or "UNKNOWN",
+        reason or "NONE",
+        message or "(no message)",
+        json.dumps(field_violations, ensure_ascii=False) if field_violations else "[]",
+    )
+
+    suffix = f" {manual_fallback_hint.strip()}" if manual_fallback_hint.strip() else ""
+    common_kwargs = {
+        "upstream_status": http_status,
+        "upstream_error_status": google_status or None,
+        "upstream_reason": reason or None,
+        "upstream_message": message or None,
+        "field_violations": field_violations,
+    }
+
+    if (
+        http_status == 429
+        or google_status == "RESOURCE_EXHAUSTED"
+        or reason in ("RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED")
+    ):
+        return GeminiServiceError(
+            f"Gemini API quota or rate limit reached.{suffix}",
+            code="quota_exceeded",
+            status_code=429,
+            **common_kwargs,
+        )
+
+    if reason in _API_KEY_INVALID_REASONS or http_status == 401 or re.search(
+        r"\bapi[_\s-]?key\b.*(?:not valid|invalid|expired|revoked)", msg_lower
+    ):
+        return GeminiServiceError(
+            f"Gemini API key is invalid, expired, or revoked.{suffix}",
+            code="invalid_api_key",
+            status_code=503,
+            **common_kwargs,
+        )
+
+    if reason in _API_KEY_RESTRICTED_REASONS or http_status == 403 or google_status == "PERMISSION_DENIED":
+        return GeminiServiceError(
+            f"Gemini API access is restricted or unauthorized for this backend.{suffix}",
+            code="api_key_restricted",
+            status_code=503,
+            **common_kwargs,
+        )
+
+    if http_status == 404 or google_status == "NOT_FOUND":
+        return GeminiServiceError(
+            f"Configured Gemini model '{Config.GEMINI_MODEL}' was not found on the API endpoint.{suffix}",
+            code="model_not_found",
+            status_code=502,
+            **common_kwargs,
+        )
+
+    if http_status == 400 or google_status == "INVALID_ARGUMENT":
+        return GeminiServiceError(
+            f"Gemini rejected the request payload (HTTP 400).{suffix}",
+            code="invalid_request",
+            status_code=502,
+            **common_kwargs,
+        )
+
+    if http_status == 504 or google_status == "DEADLINE_EXCEEDED":
+        return GeminiServiceError(
+            f"Gemini AI request timed out.{suffix}",
+            code="timeout",
+            status_code=504,
+            **common_kwargs,
+        )
+
+    if http_status == 503 or google_status == "UNAVAILABLE":
+        return GeminiServiceError(
+            f"Gemini AI service is temporarily unavailable.{suffix}",
+            code="service_unavailable",
+            status_code=503,
+            **common_kwargs,
+        )
+
+    return GeminiServiceError(
+        f"Unable to complete Gemini AI request right now.{suffix}",
+        code="api_error",
+        status_code=502,
+        **common_kwargs,
+    )
 
 
 def is_gemini_configured() -> bool:
@@ -100,25 +320,7 @@ def _generate_text(prompt: str, response_mime_type: Optional[str] = None) -> str
             config=types.GenerateContentConfig(**config_kwargs),
         )
     except genai_errors.APIError as exc:
-        status = getattr(exc, "code", 502) or 502
-        msg_lower = str(exc).lower()
-        if status == 429 or "quota" in msg_lower or "rate" in msg_lower:
-            raise GeminiServiceError(
-                "Gemini API quota or rate limit reached. Please try again shortly.",
-                code="quota_exceeded",
-                status_code=429,
-            ) from exc
-        if status in (401, 403) or "api key" in msg_lower:
-            raise GeminiServiceError(
-                "Gemini API key is invalid or unauthorized.",
-                code="invalid_api_key",
-                status_code=503,
-            ) from exc
-        raise GeminiServiceError(
-            "Unable to reach Gemini AI service right now.",
-            code="api_error",
-            status_code=502,
-        ) from exc
+        raise map_gemini_api_error(exc, operation="generate_text") from exc
     except _TIMEOUT_ERRORS as exc:
         raise GeminiServiceError(
             "Gemini AI request timed out. Please try again.",
@@ -265,6 +467,7 @@ def _generate_json_contents(
     contents: Any,
     system_instruction: str,
     temperature: float = 0.2,
+    operation: str = "generate_json",
 ) -> dict[str, Any]:
     """Call Gemini expecting a JSON object response; never falls back to fake text."""
     client = _get_client()
@@ -279,24 +482,10 @@ def _generate_json_contents(
             ),
         )
     except genai_errors.APIError as exc:
-        status = getattr(exc, "code", 502) or 502
-        msg_lower = str(exc).lower()
-        if status == 429 or "quota" in msg_lower or "rate" in msg_lower:
-            raise GeminiServiceError(
-                "Gemini API quota or rate limit reached. You can continue filling the form manually or try again shortly.",
-                code="quota_exceeded",
-                status_code=429,
-            ) from exc
-        if status in (401, 403) or "api key" in msg_lower:
-            raise GeminiServiceError(
-                "Gemini API key is invalid or unauthorized. Please continue filling the form manually.",
-                code="invalid_api_key",
-                status_code=503,
-            ) from exc
-        raise GeminiServiceError(
-            "Unable to reach Gemini AI service right now. You can continue filling the form manually.",
-            code="api_error",
-            status_code=502,
+        raise map_gemini_api_error(
+            exc,
+            operation=operation,
+            manual_fallback_hint="You can continue filling the form manually.",
         ) from exc
     except _TIMEOUT_ERRORS as exc:
         raise GeminiServiceError(
@@ -372,7 +561,12 @@ def generate_interview_start(
         '- "speechText": Same message rewritten cleanly for spoken text-to-speech (no markdown, bullets, or emojis).\n'
         '- "askedStep": Step id being asked (e.g. "crop", "quantity", ..., or "confirm").'
     )
-    parsed = _generate_json_contents(prompt, INTERVIEW_SYSTEM_INSTRUCTION, temperature=0.3)
+    parsed = _generate_json_contents(
+        prompt,
+        INTERVIEW_SYSTEM_INSTRUCTION,
+        temperature=0.3,
+        operation="crop_session_start",
+    )
     reply = str(parsed.get("reply") or "").strip()
     if not reply:
         raise GeminiServiceError(
@@ -483,7 +677,12 @@ def generate_interview_turn(
         if has_audio
         else instructions
     )
-    parsed = _generate_json_contents(contents, INTERVIEW_SYSTEM_INSTRUCTION, temperature=0.2)
+    parsed = _generate_json_contents(
+        contents,
+        INTERVIEW_SYSTEM_INSTRUCTION,
+        temperature=0.2,
+        operation="crop_session_message",
+    )
     reply = str(parsed.get("reply") or "").strip()
     if not reply:
         raise GeminiServiceError(

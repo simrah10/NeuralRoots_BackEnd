@@ -61,6 +61,10 @@ def assistant_voice():
     except VoiceValidationError as exc:
         return api_error(exc.message, exc.status_code)
     except GeminiServiceError as exc:
-        return api_error(exc.message, exc.status_code, details={"code": exc.code, "fallbackAvailable": True})
+        return api_error(
+            exc.message,
+            exc.status_code,
+            details={"code": exc.code, "fallbackAvailable": True, **exc.to_sanitized_details()},
+        )
     except ValueError as exc:
         return api_error(str(exc), 400)

@@ -20,15 +20,13 @@ crop_session_bp = Blueprint("crop_session", __name__)
 
 
 def _ai_error_response(exc: GeminiServiceError):
-    return api_error(
-        exc.message,
-        exc.status_code,
-        details={
-            "code": exc.code,
-            "fallbackAvailable": True,
-            "manualFormAvailable": True,
-        },
-    )
+    details = {
+        "code": exc.code,
+        "fallbackAvailable": True,
+        "manualFormAvailable": True,
+        **exc.to_sanitized_details(),
+    }
+    return api_error(exc.message, exc.status_code, details=details)
 
 
 @crop_session_bp.route("/api/assistant/crop-session/start", methods=["POST"])

@@ -189,7 +189,11 @@ def assistant_chat():
         result["chatId"] = chat_id
         return api_success(result)
     except GeminiServiceError as exc:
-        return api_error(exc.message, exc.status_code, details={"code": exc.code, "fallbackAvailable": True})
+        return api_error(
+            exc.message,
+            exc.status_code,
+            details={"code": exc.code, "fallbackAvailable": True, **exc.to_sanitized_details()},
+        )
     except ValueError as exc:
         return api_error(str(exc), 400)
 
@@ -208,7 +212,11 @@ def assistant_analyze():
         result = analyze_market_comparison(context_data=context_data, language=language)
         return api_success(result)
     except GeminiServiceError as exc:
-        return api_error(exc.message, exc.status_code, details={"code": exc.code, "fallbackAvailable": True})
+        return api_error(
+            exc.message,
+            exc.status_code,
+            details={"code": exc.code, "fallbackAvailable": True, **exc.to_sanitized_details()},
+        )
     except ValueError as exc:
         return api_error(str(exc), 400)
 
@@ -227,6 +235,10 @@ def assistant_explain_recommendation():
         result = explain_recommendation(context_data=context_data, language=language)
         return api_success(result)
     except GeminiServiceError as exc:
-        return api_error(exc.message, exc.status_code, details={"code": exc.code, "fallbackAvailable": True})
+        return api_error(
+            exc.message,
+            exc.status_code,
+            details={"code": exc.code, "fallbackAvailable": True, **exc.to_sanitized_details()},
+        )
     except ValueError as exc:
         return api_error(str(exc), 400)
