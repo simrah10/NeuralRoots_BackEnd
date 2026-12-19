@@ -110,7 +110,7 @@ Required variables in `backend/.env`:
 - `MONGODB_URI`: Your MongoDB Atlas SRV connection string (`mongodb+srv://...`)
 - `MONGODB_DATABASE`: `neuralroots`
 - `GEMINI_API_KEY`: Your Google AI Studio API key
-- `GEMINI_MODEL`: `gemini-2.5-flash` (configurable)
+- `GEMINI_MODEL`: `gemini-3.5-flash-lite` (configurable)
 - `CORS_ORIGINS`: Allowed frontend origins (e.g. `http://localhost:5173,https://your-user.github.io`)
 - `PORT`: `5000` locally (Render sets `PORT` automatically)
 
@@ -138,7 +138,7 @@ python app.py
    - `MONGODB_URI` = `mongodb+srv://...`
    - `MONGODB_DATABASE` = `neuralroots`
    - `GEMINI_API_KEY` = `...`
-   - `GEMINI_MODEL` = `gemini-2.5-flash`
+   - `GEMINI_MODEL` = `gemini-3.5-flash-lite`
    - `CORS_ORIGINS` = `https://<your-github-username>.github.io`
 6. In **MongoDB Atlas → Network Access**, allow Render's outbound IP addresses (or `0.0.0.0/0` only if dynamic IPs are required, keeping strong DB user credentials).
 7. In the React frontend (`Agriculture.fend`), set:

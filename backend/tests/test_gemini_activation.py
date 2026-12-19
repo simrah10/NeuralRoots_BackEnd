@@ -24,7 +24,7 @@ def gemini_env(monkeypatch):
     mongo_client = mongomock.MongoClient()
     db = mongo_client["neuralroots_gemini_activation"]
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "test-activation-secret-key")
-    monkeypatch.setattr(Config, "GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(Config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
     monkeypatch.setattr(Config, "GEMINI_TIMEOUT_SECONDS", 17)
     app = create_app({"TESTING": True}, db_override=db)
     import_mandi_csv_to_db(CSV_PATH, db)
@@ -41,7 +41,7 @@ def test_status_returns_model_without_exposing_api_key(gemini_env):
     assert "test-activation-secret-key" not in raw_text
     data = res.get_json()["data"]
     assert data["configured"] is True
-    assert data["model"] == "gemini-2.5-flash"
+    assert data["model"] == "gemini-3.5-flash-lite"
     assert data["features"]["cropSession"] is True
 
 
@@ -358,7 +358,7 @@ def test_upstream_400_api_key_reason_vs_casual_mention_vs_restricted_vs_404(gemi
                     "error": {
                         "code": 404,
                         "status": "NOT_FOUND",
-                        "message": "models/gemini-2.5-flash is not found",
+                        "message": "models/gemini-missing-test is not found",
                     }
                 },
             )
@@ -367,3 +367,135 @@ def test_upstream_400_api_key_reason_vs_casual_mention_vs_restricted_vs_404(gemi
     r4 = client.post("/api/assistant/crop-session/start", json={"language": "en"})
     assert r4.status_code == 502
     assert r4.get_json()["details"]["code"] == "model_not_found"
+
+
+def test_default_model_fallback_and_all_gemini_services_use_configured_model(gemini_env, monkeypatch):
+    import importlib
+    import io
+    import config as config_module
+    from services import voice_service
+
+    # 1. Verify default fallback when GEMINI_MODEL env var is unset or whitespace-only
+    original_config_cls = config_module.Config
+    try:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+        reloaded = importlib.reload(config_module)
+        assert reloaded.Config.DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+        assert reloaded.Config.GEMINI_MODEL == "gemini-3.5-flash-lite"
+
+        monkeypatch.setenv("GEMINI_MODEL", "   ")
+        reloaded = importlib.reload(config_module)
+        assert reloaded.Config.GEMINI_MODEL == "gemini-3.5-flash-lite"
+    finally:
+        config_module.Config = original_config_cls
+
+    # Restore test key/model on active Config and override GEMINI_MODEL to verify every endpoint uses it
+    client, _db = gemini_env
+    override_model = "gemini-3.5-flash-override-test"
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", "test-activation-secret-key")
+    monkeypatch.setattr(Config, "GEMINI_MODEL", override_model)
+
+    observed_models = []
+
+    class RecordingModels:
+        def generate_content(self, model, contents, config):
+            observed_models.append(model)
+            mime = getattr(config, "response_mime_type", None)
+            prompt_text = str(contents)
+            if mime == "application/json":
+                if "9-step interview order:" in prompt_text:
+                    return SimpleNamespace(
+                        text=json.dumps({
+                            "reply": "Hello! Which crop?",
+                            "speechText": "Hello! Which crop?",
+                            "askedStep": "crop",
+                        })
+                    )
+                if "9-step interview schema" in prompt_text:
+                    return SimpleNamespace(
+                        text=json.dumps({
+                            "transcript": "wheat",
+                            "detectedLanguage": "en",
+                            "extractedFields": {"cropId": "wheat", "cropName": "Wheat"},
+                            "correctionFields": [],
+                            "skippedOptionalFields": [],
+                            "needsClarification": False,
+                            "clarificationField": None,
+                            "confirmationIntent": "none",
+                            "reply": "How much quantity?",
+                            "speechText": "How much quantity?",
+                            "askedStep": "quantity",
+                        })
+                    )
+                if "transcript" in prompt_text and "answer" in prompt_text:
+                    return SimpleNamespace(
+                        text=json.dumps({
+                            "transcript": "Which mandi?",
+                            "answer": "Check net proceeds.",
+                        })
+                    )
+                return SimpleNamespace(
+                    text=json.dumps({
+                        "summary": "Summary",
+                        "recommendationReason": "Reason",
+                        "expenseInsight": "Expense",
+                        "sellingConsiderations": "Risk",
+                    })
+                )
+            return SimpleNamespace(text="Grounded answer.")
+
+    fake_client = SimpleNamespace(models=RecordingModels())
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: fake_client)
+    monkeypatch.setattr(voice_service, "_get_client", lambda: fake_client)
+
+    sample_crop_input = {
+        "cropId": "wheat",
+        "location": "Nashik, Maharashtra",
+        "quantity": 10,
+        "unit": "quintals",
+        "qualityGrade": "A",
+        "harvestDate": "2026-12-18",
+        "maxWaitDays": 5,
+        "storageAvailability": "basic",
+    }
+
+    health = client.get("/api/health").get_json()["data"]
+    assert health["geminiModel"] == override_model
+
+    status = client.get("/api/assistant/status").get_json()["data"]
+    assert status["model"] == override_model
+
+    start_res = client.post("/api/assistant/crop-session/start", json={"language": "en"})
+    assert start_res.status_code == 201
+    sid = start_res.get_json()["data"]["sessionId"]
+
+    msg_res = client.post("/api/assistant/crop-session/message", json={"sessionId": sid, "message": "wheat"})
+    assert msg_res.status_code == 200
+
+    chat_res = client.post("/api/assistant/chat", json={"question": "Best market?", "cropInput": sample_crop_input, "language": "en"})
+    assert chat_res.status_code == 200
+    assert chat_res.get_json()["data"]["model"] == override_model
+
+    analyze_res = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert analyze_res.status_code == 200
+    assert analyze_res.get_json()["data"]["model"] == override_model
+
+    explain_res = client.post("/api/assistant/explain-recommendation", json={"cropInput": sample_crop_input, "language": "en"})
+    assert explain_res.status_code == 200
+    assert explain_res.get_json()["data"]["model"] == override_model
+
+    voice_res = client.post(
+        "/api/assistant/voice",
+        data={
+            "audio": (io.BytesIO(b"RIFFfakewavbytes"), "q.wav", "audio/wav"),
+            "language": "en",
+            "cropInput": json.dumps(sample_crop_input),
+        },
+        content_type="multipart/form-data",
+    )
+    assert voice_res.status_code == 200
+    assert voice_res.get_json()["data"]["model"] == override_model
+
+    # All 6 generate_content calls across interview start/message, chat, analyze, explain, and voice used the configured model
+    assert len(observed_models) == 6
+    assert all(m == override_model for m in observed_models)
