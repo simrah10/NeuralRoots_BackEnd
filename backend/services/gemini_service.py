@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import re
 import socket
 import time
@@ -311,21 +312,25 @@ def map_gemini_api_error(
 
 
 def retry_transient_gemini_call(
-    call_fn: Callable[[], _T],
+    call_fn: Callable[[int], _T],
     operation: str = "generate_content",
     manual_fallback_hint: str = "",
 ) -> _T:
     """Execute a read-only Gemini inference call with at most ONE controlled retry for transient 503/504 errors.
 
-    Only retries when remaining wall-clock budget fits safely below frontend and Gunicorn timeouts.
+    Enforces a strict total wall-clock budget across Attempt 1 + backoff + Attempt 2 by passing
+    the capped per-attempt timeout (in milliseconds) to ``call_fn`` so a retry can never exceed
+    the configured retry budget (28s default, safely under the frontend's 30s timeout and Gunicorn's 60s timeout).
     """
     started = time.monotonic()
     backoff = min(_MAX_RETRY_BACKOFF_SECONDS, max(0.0, float(Config.GEMINI_RETRY_BACKOFF_SECONDS)))
     budget = max(_MIN_RETRY_WINDOW_SECONDS, float(Config.GEMINI_RETRY_BUDGET_SECONDS))
+    configured_timeout_ms = max(5, int(Config.GEMINI_TIMEOUT_SECONDS or 25)) * 1000
+    next_timeout_ms = min(configured_timeout_ms, max(1000, math.floor(budget) * 1000))
 
     for attempt in (1, 2):
         try:
-            return call_fn()
+            return call_fn(next_timeout_ms)
         except genai_errors.APIError as exc:
             info = _extract_google_api_error_info(exc)
             elapsed = time.monotonic() - started
@@ -335,14 +340,17 @@ def retry_transient_gemini_call(
                 and _is_transient_retryable_api_error(info)
                 and remaining_after_backoff >= _MIN_RETRY_WINDOW_SECONDS
             ):
+                # Floor to whole seconds so SDK's X-Server-Timeout ceil() never exceeds remaining budget
+                next_timeout_ms = min(configured_timeout_ms, math.floor(remaining_after_backoff) * 1000)
                 logger.warning(
-                    "Transient Google Gemini error | op=%s | model=%s | http_status=%s | google_status=%s | elapsed_s=%.2f | retrying_once_after_s=%.2f",
+                    "Transient Google Gemini error | op=%s | model=%s | http_status=%s | google_status=%s | elapsed_s=%.2f | retrying_once_after_s=%.2f | retry_timeout_ms=%s",
                     operation,
                     Config.GEMINI_MODEL,
                     info["http_status"],
                     info["google_status"] or "UNKNOWN",
                     elapsed,
                     backoff,
+                    next_timeout_ms,
                 )
                 if backoff > 0:
                     time.sleep(backoff)
@@ -365,12 +373,12 @@ def retry_transient_gemini_call(
             ) from exc
         except _TIMEOUT_ERRORS as exc:
             logger.error(
-                "Google Gemini client timeout | op=%s | model=%s | attempts=%s | elapsed_s=%.2f | timeout_s=%s",
+                "Google Gemini client timeout | op=%s | model=%s | attempts=%s | elapsed_s=%.2f | attempt_timeout_ms=%s",
                 operation,
                 Config.GEMINI_MODEL,
                 attempt,
                 time.monotonic() - started,
-                Config.GEMINI_TIMEOUT_SECONDS,
+                next_timeout_ms,
             )
             hint = f" {manual_fallback_hint.strip()}" if manual_fallback_hint.strip() else " Your entered information is safe — please retry in a moment or continue manually."
             raise GeminiServiceError(
@@ -425,10 +433,13 @@ def _generate_text(prompt: str, response_mime_type: Optional[str] = None) -> str
 
     try:
         response = retry_transient_gemini_call(
-            lambda: client.models.generate_content(
+            lambda timeout_ms: client.models.generate_content(
                 model=Config.GEMINI_MODEL,
                 contents=prompt,
-                config=types.GenerateContentConfig(**config_kwargs),
+                config=types.GenerateContentConfig(
+                    **config_kwargs,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
+                ),
             ),
             operation="generate_text",
         )
@@ -581,13 +592,14 @@ def _generate_json_contents(
     client = _get_client()
     try:
         response = retry_transient_gemini_call(
-            lambda: client.models.generate_content(
+            lambda timeout_ms: client.models.generate_content(
                 model=Config.GEMINI_MODEL,
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
                     response_mime_type="application/json",
                     temperature=temperature,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
                 ),
             ),
             operation=operation,

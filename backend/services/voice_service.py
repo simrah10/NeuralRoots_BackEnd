@@ -110,7 +110,7 @@ def process_voice_question(
         )
 
         response = retry_transient_gemini_call(
-            lambda: client.models.generate_content(
+            lambda timeout_ms: client.models.generate_content(
                 model=Config.GEMINI_MODEL,
                 contents=[
                     types.Part.from_bytes(data=payload_bytes, mime_type=norm_mime),
@@ -120,6 +120,7 @@ def process_voice_question(
                     system_instruction=NEURALROOTS_SYSTEM_INSTRUCTION,
                     response_mime_type="application/json",
                     temperature=0.3,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
                 ),
             ),
             operation="voice_question",

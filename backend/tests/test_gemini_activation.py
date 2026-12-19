@@ -659,6 +659,60 @@ def test_upstream_504_and_503_controlled_single_retry_and_budget_guard(gemini_en
     assert calls["n"] == 2
     assert sleeps == [0.5]
 
+    # 7. Attempt 2 per-request http_options.timeout is capped to remaining budget (total <= 28s < 30s frontend timeout)
+    monkeypatch.setattr(Config, "GEMINI_TIMEOUT_SECONDS", 25)
+    monkeypatch.setattr(Config, "GEMINI_RETRY_BACKOFF_SECONDS", 0.75)
+    monkeypatch.setattr(Config, "GEMINI_RETRY_BUDGET_SECONDS", 28)
+    clock_ticks_2 = iter([100.0, 110.2])  # started=100.0, after attempt 1=110.2 -> remaining=17.05s -> 17000ms cap
+    monkeypatch.setattr(time_module, "monotonic", lambda: next(clock_ticks_2))
+    observed_timeouts = []
+
+    class CapCheckModels:
+        def generate_content(self, model, contents, config):
+            observed_timeouts.append(config.http_options.timeout)
+            if len(observed_timeouts) == 1:
+                raise genai_errors.APIError(
+                    503,
+                    {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Temporary overload"}},
+                )
+            return SimpleNamespace(
+                text=json.dumps({
+                    "summary": "Capped retry ok",
+                    "recommendationReason": "Reason",
+                    "expenseInsight": "Expense",
+                    "sellingConsiderations": "Risk",
+                })
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=CapCheckModels()))
+    res7 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res7.status_code == 200
+    assert observed_timeouts == [25000, 17000]
+    assert 10.2 + 0.75 + (observed_timeouts[1] / 1000.0) <= 28.0
+
+    # 8. Attempt 1 timeout cannot exceed configured budget even if GEMINI_TIMEOUT_SECONDS > GEMINI_RETRY_BUDGET_SECONDS
+    monkeypatch.setattr(Config, "GEMINI_TIMEOUT_SECONDS", 40)
+    monkeypatch.setattr(Config, "GEMINI_RETRY_BUDGET_SECONDS", 28)
+    monkeypatch.setattr(time_module, "monotonic", lambda: 100.0)
+    observed_timeouts.clear()
+
+    class SingleSuccessModels:
+        def generate_content(self, model, contents, config):
+            observed_timeouts.append(config.http_options.timeout)
+            return SimpleNamespace(
+                text=json.dumps({
+                    "summary": "Ok",
+                    "recommendationReason": "Reason",
+                    "expenseInsight": "Expense",
+                    "sellingConsiderations": "Risk",
+                })
+            )
+
+    monkeypatch.setattr(gemini_service, "_get_client", lambda: SimpleNamespace(models=SingleSuccessModels()))
+    res8 = client.post("/api/assistant/analyze", json={"cropInput": sample_crop_input, "language": "en"})
+    assert res8.status_code == 200
+    assert observed_timeouts == [28000]
+
 
 def test_env_var_model_precedence_over_default(monkeypatch):
     import importlib
