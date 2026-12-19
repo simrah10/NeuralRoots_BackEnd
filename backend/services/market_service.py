@@ -16,12 +16,14 @@ from database.db import (
     serialize_doc,
 )
 from services.calculation_service import compare_all_markets
+from services.mandi_directory import DEMO_PRICE_DISCLAIMER
 from services.mandi_service import (
     DEFAULT_DATA_SOURCE,
     DEFAULT_DATA_SOURCE_LABEL,
     PRICE_UNIT,
     build_crop_profile_from_mandi,
     build_freshness_info,
+    build_mapped_demo_markets,
     compare_mandi_markets,
     find_matching_mandi_markets,
     get_mandi_crop_ids,
@@ -199,6 +201,7 @@ def compare_markets_and_summarize(
     use_mandi_data: bool = True,
     include_all_locations: bool = False,
     include_demo_fallback: bool = True,
+    demo_source: str = "mapped_mandis",
     state: Optional[str] = None,
     district: Optional[str] = None,
     market: Optional[str] = None,
@@ -228,6 +231,9 @@ def compare_markets_and_summarize(
             cost_params=cost_params,
             db=db,
         )
+
+    actual_markets_list: list[dict[str, Any]] = []
+    demo_markets_list: list[dict[str, Any]] = []
 
     if match and match["matched"]:
         records_used = match["recordsUsed"]
@@ -262,10 +268,12 @@ def compare_markets_and_summarize(
             market_type=market_type,
             cost_params=cost_params,
         )
+        actual_markets_list = filtered_sorted
 
         meta = match["metadata"]
         latest_matched_date = max((m["priceDate"] for m in all_ranked if m.get("priceDate")), default=meta.get("latestArrivalDate"))
         freshness = build_freshness_info(latest_matched_date)
+        has_any_distance = any(isinstance(m.get("distanceKm"), (int, float)) and m["distanceKm"] > 0 for m in all_ranked)
         data_source_info = {
             "mode": "agmarknet_mandi",
             "isActualPrice": True,
@@ -282,13 +290,15 @@ def compare_markets_and_summarize(
             "isHistorical": freshness["isHistorical"],
             "ageDays": freshness["ageDays"],
             "priceFreshnessLabel": freshness["priceFreshnessLabel"],
-            "costSource": "farmer_adjusted_estimates" if cost_params else "estimated_defaults",
+            "costSource": "farmer_adjusted_estimates" if cost_params else ("estimated_defaults" if has_any_distance else "estimated_defaults_no_distance"),
             "costNote": (
-                "Mandi prices are actual AGMARKNET CSV figures. Distance, transport, loading, unloading, "
-                "mandi fees, storage, and spoilage are estimated unless overridden."
+                "Mandi prices are actual AGMARKNET CSV figures. Loading, unloading, mandi fees, storage, "
+                "and spoilage are estimated unless overridden; transport is excluded when distance is unknown."
             ),
             "matchedRecords": len(records_used),
             "matchedMarkets": len(all_ranked),
+            "actualCount": len(all_ranked),
+            "demoCount": 0,
             "availableLocationsForCrop": match["availableLocationsForCrop"],
             "warnings": match["warnings"],
             "message": (
@@ -309,10 +319,14 @@ def compare_markets_and_summarize(
                 "comparisonId": None,
                 "crop": crop,
                 "markets": [],
+                "actualMarkets": [],
+                "demoMarkets": [],
                 "bestMarket": None,
                 "runnerUpMarket": None,
                 "summary": {
                     "totalMarkets": 0,
+                    "actualCount": 0,
+                    "demoCount": 0,
                     "bestNetProceeds": 0,
                     "lowestNetProceeds": 0,
                     "averageNetProceeds": 0,
@@ -339,6 +353,8 @@ def compare_markets_and_summarize(
                     "costSource": "none",
                     "matchedRecords": 0,
                     "matchedMarkets": 0,
+                    "actualCount": 0,
+                    "demoCount": 0,
                     "availableLocationsForCrop": available_locs,
                     "warnings": match_warnings,
                     "message": (
@@ -353,10 +369,14 @@ def compare_markets_and_summarize(
                 "comparisonId": None,
                 "crop": crop,
                 "markets": [],
+                "actualMarkets": [],
+                "demoMarkets": [],
                 "bestMarket": None,
                 "runnerUpMarket": None,
                 "summary": {
                     "totalMarkets": 0,
+                    "actualCount": 0,
+                    "demoCount": 0,
                     "bestNetProceeds": 0,
                     "lowestNetProceeds": 0,
                     "averageNetProceeds": 0,
@@ -383,6 +403,8 @@ def compare_markets_and_summarize(
                     "costSource": "none",
                     "matchedRecords": 0,
                     "matchedMarkets": 0,
+                    "actualCount": 0,
+                    "demoCount": 0,
                     "availableLocationsForCrop": available_locs,
                     "warnings": match_warnings,
                     "message": (
@@ -392,35 +414,64 @@ def compare_markets_and_summarize(
                 },
             }
 
-        all_markets = get_all_markets(None, db=db)
-        all_ranked_raw = compare_all_markets(
-            all_markets, crop, crop_input, wait_days=wait_days, sort_by="netProceeds", market_type="All"
-        )
-        filtered_raw = compare_all_markets(
-            all_markets, crop, crop_input, wait_days=wait_days, sort_by=sort_by, market_type=market_type
-        )
-        sample_flags = {
-            "priceSource": "sample",
-            "isActualPrice": False,
-            "isDemoFallback": True,
-            "priceDate": None,
-            "priceDateDisplay": None,
-            "priceUnit": PRICE_UNIT,
-            "priceBasis": "sample_reference",
-            "isToday": False,
-            "isHistorical": False,
-            "priceFreshnessLabel": "Sample Demo Price (not live mandi data)",
-            "costSource": "sample_estimates",
-        }
-        all_ranked = [{**m, **sample_flags} for m in all_ranked_raw]
-        filtered_sorted = [{**m, **sample_flags} for m in filtered_raw]
+        if demo_source == "legacy_seed":
+            all_markets = get_all_markets(None, db=db)
+            all_ranked_raw = compare_all_markets(
+                all_markets, crop, crop_input, wait_days=wait_days, sort_by="netProceeds", market_type="All"
+            )
+            filtered_raw = compare_all_markets(
+                all_markets, crop, crop_input, wait_days=wait_days, sort_by=sort_by, market_type=market_type
+            )
+            sample_flags = {
+                "priceSource": "sample",
+                "priceType": "demo",
+                "isActualPrice": False,
+                "isDemoPrice": True,
+                "isDemoFallback": True,
+                "priceDate": None,
+                "priceDateDisplay": None,
+                "priceUnit": PRICE_UNIT,
+                "priceBasis": "sample_reference",
+                "isToday": False,
+                "isHistorical": False,
+                "priceFreshnessLabel": "Sample Demo Price (not live mandi data)",
+                "costSource": "sample_estimates",
+            }
+            all_ranked = [{**m, **sample_flags} for m in all_ranked_raw]
+            filtered_sorted = [{**m, **sample_flags} for m in filtered_raw]
+            data_source_label = "NeuralRoots Legacy Sample Demo Data"
+            freshness_label = "Sample Demo Fallback (not actual AGMARKNET mandi prices)"
+            cost_source_val = "sample_estimates"
+        else:
+            # Default: deterministic demo prices across the 23 verified coordinate-backed mandis (zero fictional markets)
+            all_ranked = build_mapped_demo_markets(
+                crop, crop_input, excluded_match_keys=set(), wait_days=wait_days, cost_params=cost_params
+            )
+            filtered_sorted = list(all_ranked)
+            if market_type and market_type != "All":
+                filtered_sorted = [m for m in filtered_sorted if m.get("type") == market_type]
+            if sort_by == "distanceKm":
+                filtered_sorted = sorted(
+                    filtered_sorted,
+                    key=lambda x: (
+                        0 if isinstance(x.get("distanceKm"), (int, float)) and x["distanceKm"] > 0 else 1,
+                        float(x["distanceKm"]) if isinstance(x.get("distanceKm"), (int, float)) and x["distanceKm"] > 0 else float("inf"),
+                    ),
+                )
+            elif sort_by == "pricePerQuintal":
+                filtered_sorted = sorted(filtered_sorted, key=lambda x: x["pricePerQuintal"], reverse=True)
+            data_source_label = "Deterministic Demo Fallback (23 Mapped Mandis)"
+            freshness_label = DEMO_PRICE_DISCLAIMER
+            cost_source_val = "demo_estimates_no_distance"
 
+        demo_markets_list = filtered_sorted
         data_source_info = {
             "mode": "demo_fallback",
+            "demoSource": demo_source,
             "isActualPrice": False,
             "isDemoFallback": True,
-            "dataSource": "sample",
-            "dataSourceLabel": "NeuralRoots Sample Demo Data",
+            "dataSource": "demo_deterministic" if demo_source != "legacy_seed" else "sample",
+            "dataSourceLabel": data_source_label,
             "priceUnit": PRICE_UNIT,
             "locationMatchLevel": "none",
             "priceDate": None,
@@ -430,15 +481,17 @@ def compare_markets_and_summarize(
             "isToday": False,
             "isHistorical": False,
             "ageDays": None,
-            "priceFreshnessLabel": "Sample Demo Fallback (not actual AGMARKNET mandi prices)",
-            "costSource": "sample_estimates",
+            "priceFreshnessLabel": freshness_label,
+            "costSource": cost_source_val,
             "matchedRecords": 0,
             "matchedMarkets": 0,
+            "actualCount": 0,
+            "demoCount": len(all_ranked),
             "availableLocationsForCrop": available_locs,
             "warnings": match_warnings,
             "message": (
                 "No actual AGMARKNET mandi price records matched your crop and location. "
-                "Showing clearly labelled sample demo estimates."
+                "Showing clearly labelled deterministic demo estimates for verified mapped mandis."
             ),
         }
 
@@ -446,14 +499,26 @@ def compare_markets_and_summarize(
     runner_up = all_ranked[1] if len(all_ranked) > 1 else None
 
     df = pd.DataFrame(all_ranked)
+    valid_distance_rows = [
+        m for m in all_ranked
+        if isinstance(m.get("distanceKm"), (int, float)) and m["distanceKm"] > 0
+    ]
+    nearest_market_name = (
+        min(valid_distance_rows, key=lambda m: float(m["distanceKm"]))["name"]
+        if valid_distance_rows
+        else None
+    )
+
     summary = {
         "totalMarkets": len(all_ranked),
+        "actualCount": len([m for m in all_ranked if m.get("isActualPrice") is True]),
+        "demoCount": len([m for m in all_ranked if m.get("isDemoFallback") is True]),
         "bestNetProceeds": float(df["netProceeds"].max()) if not df.empty else 0,
         "lowestNetProceeds": float(df["netProceeds"].min()) if not df.empty else 0,
         "averageNetProceeds": round(float(df["netProceeds"].mean()), 2) if not df.empty else 0,
         "netSpread": float(df["netProceeds"].max() - df["netProceeds"].min()) if not df.empty else 0,
         "highestHeadlinePriceMarket": str(df.loc[df["pricePerQuintal"].idxmax(), "name"]) if not df.empty else None,
-        "nearestMarket": str(df.loc[df["distanceKm"].idxmin(), "name"]) if not df.empty else None,
+        "nearestMarket": nearest_market_name,
     }
 
     comparison_id = None
@@ -474,6 +539,8 @@ def compare_markets_and_summarize(
         "comparisonId": comparison_id,
         "crop": crop,
         "markets": filtered_sorted,
+        "actualMarkets": actual_markets_list,
+        "demoMarkets": demo_markets_list,
         "bestMarket": best_market,
         "runnerUpMarket": runner_up,
         "summary": summary,

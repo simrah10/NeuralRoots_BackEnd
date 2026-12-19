@@ -3,10 +3,14 @@
 from flask import Blueprint, request
 
 from services.mandi_service import (
+    get_dashboard_summary,
     get_latest_mandi_price,
     get_mandi_commodities,
     get_mandi_locations,
+    get_mandi_market_detail,
+    get_mandi_price_history,
     get_mandi_summary,
+    get_unified_mandi_directory,
     query_mandi_prices,
 )
 from utils.formatters import api_error, api_success
@@ -23,6 +27,39 @@ def _parse_bool(raw: str | None) -> bool:
 @mandi_bp.route("/api/mandi/summary", methods=["GET"])
 def mandi_summary():
     return api_success(get_mandi_summary())
+
+
+@mandi_bp.route("/api/dashboard/summary", methods=["GET"])
+def dashboard_summary():
+    return api_success(get_dashboard_summary())
+
+
+@mandi_bp.route("/api/mandi/directory", methods=["GET"])
+def mandi_directory():
+    state = request.args.get("state")
+    district = request.args.get("district")
+    crop = request.args.get("crop") or request.args.get("commodity") or request.args.get("cropId")
+    include_unmapped = request.args.get("includeUnmapped", "true").strip().lower() not in ("0", "false", "no")
+    return api_success(
+        get_unified_mandi_directory(
+            state=state,
+            district=district,
+            crop=crop,
+            include_unmapped=include_unmapped,
+        )
+    )
+
+
+@mandi_bp.route("/api/mandi/markets/<path:market_id>", methods=["GET"])
+def mandi_market_detail(market_id: str):
+    crop = request.args.get("crop") or request.args.get("commodity") or request.args.get("cropId")
+    try:
+        detail = get_mandi_market_detail(market_id=market_id, crop=crop)
+    except ValueError as exc:
+        return api_error(str(exc), 400)
+    if not detail:
+        return api_error(f"Mandi market '{market_id}' not found.", 404)
+    return api_success(detail)
 
 
 @mandi_bp.route("/api/mandi/commodities", methods=["GET"])
@@ -117,6 +154,81 @@ def mandi_prices():
     except ValueError as exc:
         return api_error(str(exc), 400)
 
+    return api_success(result)
+
+
+@mandi_bp.route("/api/mandi/prices/crop/<crop_id>", methods=["GET"])
+def mandi_prices_for_crop(crop_id: str):
+    state = request.args.get("state")
+    district = request.args.get("district")
+    market = request.args.get("market")
+    variety = request.args.get("variety")
+    grade = request.args.get("grade")
+    date = request.args.get("date")
+    date_from = request.args.get("dateFrom") or request.args.get("fromDate")
+    date_to = request.args.get("dateTo") or request.args.get("toDate")
+    latest_only = _parse_bool(request.args.get("latestOnly"))
+    sort_by = request.args.get("sortBy") or "arrivalDate"
+    order = request.args.get("order")
+
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+    except (TypeError, ValueError):
+        return api_error("Query parameter 'page' must be a positive integer.", 400)
+    try:
+        limit = min(200, max(1, int(request.args.get("limit", 50))))
+    except (TypeError, ValueError):
+        return api_error("Query parameter 'limit' must be an integer between 1 and 200.", 400)
+
+    try:
+        result = query_mandi_prices(
+            crop=crop_id,
+            state=state,
+            district=district,
+            market=market,
+            variety=variety,
+            grade=grade,
+            date=date,
+            date_from=date_from,
+            date_to=date_to,
+            latest_only=latest_only,
+            sort_by=sort_by,
+            order=order,
+            page=page,
+            limit=limit,
+        )
+    except ValueError as exc:
+        return api_error(str(exc), 400)
+    return api_success(result)
+
+
+@mandi_bp.route("/api/mandi/prices/history", methods=["GET"])
+def mandi_price_history():
+    crop = request.args.get("crop") or request.args.get("commodity") or request.args.get("cropId")
+    state = request.args.get("state")
+    district = request.args.get("district")
+    market = request.args.get("market")
+    variety = request.args.get("variety")
+    grade = request.args.get("grade")
+    date_from = request.args.get("dateFrom") or request.args.get("fromDate")
+    date_to = request.args.get("dateTo") or request.args.get("toDate")
+
+    if not crop or not crop.strip():
+        return api_error("Query parameter 'crop' (or 'commodity'/'cropId') is required.", 400)
+
+    try:
+        result = get_mandi_price_history(
+            crop=crop,
+            state=state,
+            district=district,
+            market=market,
+            variety=variety,
+            grade=grade,
+            date_from=date_from,
+            date_to=date_to,
+        )
+    except ValueError as exc:
+        return api_error(str(exc), 400)
     return api_success(result)
 
 

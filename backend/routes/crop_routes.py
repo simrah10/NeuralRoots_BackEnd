@@ -3,6 +3,7 @@
 from flask import Blueprint, request
 
 from services.calculation_service import QUALITY_GRADES, STORAGE_OPTIONS, evaluate_sell_decision
+from services.mandi_service import get_mandi_commodities
 from services.market_service import (
     compare_markets_and_summarize,
     create_crop,
@@ -20,8 +21,11 @@ crop_bp = Blueprint("crops", __name__)
 @crop_bp.route("/api/crops", methods=["GET"])
 def list_crops():
     crops = get_all_crops()
+    mandi_info = get_mandi_commodities()
     return api_success({
         "crops": crops,
+        "mandiCommodities": mandi_info.get("commodities", []),
+        "mandiMetadata": mandi_info.get("metadata"),
         "qualityGrades": QUALITY_GRADES,
         "storageOptions": STORAGE_OPTIONS,
     })
@@ -65,6 +69,7 @@ def submit_crop_details():
     use_mandi_data = payload.get("useMandiData", True) is not False
     include_all_locations = bool(payload.get("includeAllLocations", False))
     include_demo_fallback = payload.get("includeDemoFallback", True) is not False
+    demo_source = str(payload.get("demoSource") or "mapped_mandis")
 
     try:
         comparison = compare_markets_and_summarize(
@@ -74,6 +79,7 @@ def submit_crop_details():
             use_mandi_data=use_mandi_data,
             include_all_locations=include_all_locations,
             include_demo_fallback=include_demo_fallback,
+            demo_source=demo_source,
             state=payload.get("state"),
             district=payload.get("district"),
             market=payload.get("market"),
@@ -105,6 +111,7 @@ def submit_crop_details():
         use_mandi_data=use_mandi_data,
         include_all_locations=include_all_locations,
         include_demo_fallback=include_demo_fallback,
+        demo_source=demo_source,
         state=payload.get("state"),
         district=payload.get("district"),
         market=payload.get("market"),
@@ -120,6 +127,8 @@ def submit_crop_details():
             "comparisonId": saved["comparisonId"],
             "crop": saved["crop"],
             "markets": saved["markets"],
+            "actualMarkets": saved.get("actualMarkets", []),
+            "demoMarkets": saved.get("demoMarkets", []),
             "bestMarket": saved["bestMarket"],
             "runnerUpMarket": saved["runnerUpMarket"],
             "decision": decision,

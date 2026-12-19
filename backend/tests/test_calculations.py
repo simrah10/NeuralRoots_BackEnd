@@ -16,7 +16,7 @@ from services.calculation_service import (
 )
 from services.market_service import get_all_crops, get_all_markets
 
-FRONTEND_DIR = Path(r"C:\Users\abuba\Desktop\Agriculture.fend")
+FRONTEND_DIR = Path(r"C:\Users\mohds\NeuralRoots_FrontEnd")
 
 
 @pytest.fixture()

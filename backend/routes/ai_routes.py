@@ -106,7 +106,24 @@ def _build_verified_context(payload: dict) -> dict:
 
 @ai_bp.route("/api/assistant/status", methods=["GET"])
 def ai_status():
-    return api_success({"configured": is_gemini_configured()})
+    configured = is_gemini_configured()
+    return api_success({
+        "configured": configured,
+        "provider": "google_gemini",
+        "manualFormAvailable": True,
+        "features": {
+            "chat": configured,
+            "voice": configured,
+            "analyze": configured,
+            "explainRecommendation": configured,
+            "cropSession": configured,
+        },
+        "message": (
+            "Google Gemini AI is configured and ready."
+            if configured
+            else "Gemini API key is not configured yet. Market data, comparisons, recommendations, and manual Sell My Crop work normally."
+        ),
+    })
 
 
 @ai_bp.route("/api/assistant/history", methods=["GET"])

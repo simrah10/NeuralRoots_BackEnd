@@ -43,7 +43,8 @@ backend/
     ├── test_calculations.py      # Includes Node.js parity tests against calculations.js
     ├── test_api.py               # MongoDB collection, API, Gemini & voice tests
     ├── test_crop_session.py      # 9-step conversational voice/text interview tests
-    └── test_mandi_integration.py # CSV import, dedup, mandi API & comparison tests
+    ├── test_mandi_integration.py # CSV import, dedup, mandi API & comparison tests
+    └── test_unified_integration.py # 23-mandi directory, history, dashboard & no-fake-data tests
 ```
 
 ## MongoDB Atlas Collections
@@ -154,14 +155,20 @@ python app.py
 | `GET` | `/api/crops/<id>` | Get metadata and price history for a single crop |
 | `POST` | `/api/crops` | Add a new custom crop |
 | `POST` | `/api/crops/details` | Save farmer & crop submission, compute comparison, save history |
+| `GET` | `/api/dashboard/summary` | Real MongoDB counts, mandi dataset summary, directory counts & explicit `unavailableStats` |
 | `GET` | `/api/mandi/summary` | Mandi dataset counts, date range, freshness, and source metadata |
+| `GET` | `/api/mandi/directory` | Unified 23 verified mapped yards + 9 unmapped AP yards + imported DB prices (`?state=`, `?district=`, `?crop=`, `?includeUnmapped=`) |
+| `GET` | `/api/mandi/markets/<marketId>` | Full mandi details including provenance and all latest commodity prices at that yard |
 | `GET` | `/api/mandi/commodities` | Available AGMARKNET commodities with min/max/avg modal prices |
 | `GET` | `/api/mandi/locations` | Available states, districts, and markets (optional `?state=`, `?district=`, `?crop=`) |
 | `GET` | `/api/mandi/states` | Available states |
 | `GET` | `/api/mandi/districts` | Available districts (optional `?state=`) |
-| `GET` | `/api/mandi/markets` | Available mandi markets (optional `?state=`, `?district=`) |
+| `GET` | `/api/mandi/markets` | Available mandi markets enriched with verified coordinates where mapped (optional `?state=`, `?district=`) |
 | `GET` | `/api/mandi/prices` | Filtered, paginated mandi prices (`crop`, `state`, `district`, `market`, `date`, `dateFrom`, `dateTo`, `latestOnly`) |
+| `GET` | `/api/mandi/prices/crop/<cropId>` | Crop-specific mandi prices |
+| `GET` | `/api/mandi/prices/history` | Actual multi-day historical price series only (`hasHistory: false` when < 2 dates exist) |
 | `GET` | `/api/mandi/prices/latest` | Latest available price for a crop and market (`?crop=&market=`) |
+| `GET` | `/api/assistant/status` | Gemini readiness status & available features (`configured`, `manualFormAvailable: true`, never leaks API key) |
 | `GET` | `/api/markets` | List seeded markets (optional `?type=` filter) plus `mandiSummary` |
 | `POST` | `/api/markets/compare` | Compare & rank markets (`sortBy`, `marketType`, `waitDays`) |
 | `POST` | `/api/recommendations` | Generate & save Sell Now vs. Wait recommendation |

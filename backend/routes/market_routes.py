@@ -62,6 +62,7 @@ def compare_markets():
     use_mandi_data = payload.get("useMandiData", True) is not False
     include_all_locations = bool(payload.get("includeAllLocations", False))
     include_demo_fallback = payload.get("includeDemoFallback", True) is not False
+    demo_source = str(payload.get("demoSource") or "mapped_mandis")
 
     try:
         result = compare_markets_and_summarize(
@@ -73,6 +74,7 @@ def compare_markets():
             use_mandi_data=use_mandi_data,
             include_all_locations=include_all_locations,
             include_demo_fallback=include_demo_fallback,
+            demo_source=demo_source,
             state=payload.get("state"),
             district=payload.get("district"),
             market=payload.get("market"),

@@ -358,10 +358,12 @@ def test_market_comparison_and_recommendations_use_real_mandi_data(mandi_client)
     assert wheat_fb.status_code == 200
     wf = wheat_fb.get_json()["data"]
     assert wf["dataSourceInfo"]["mode"] == "demo_fallback"
+    assert wf["dataSourceInfo"]["demoSource"] == "mapped_mandis"
     assert wf["dataSourceInfo"]["isDemoFallback"] is True
     assert wf["dataSourceInfo"]["isActualPrice"] is False
-    assert all(m["isDemoFallback"] is True and m["isActualPrice"] is False for m in wf["markets"])
-    assert wf["bestMarket"]["name"] == "Valley Agro Hub"
+    assert len(wf["markets"]) == 23
+    assert all(m["isDemoFallback"] is True and m["isActualPrice"] is False and m["hasCoordinates"] is True for m in wf["markets"])
+    assert all(m["distanceKm"] is None and m["transportCost"] is None for m in wf["markets"])
 
     # Opting out of demo fallback returns no_data cleanly
     no_fb = client.post(

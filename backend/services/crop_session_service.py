@@ -1145,6 +1145,8 @@ def confirm_and_submit_crop_session(
         "comparisonId": saved["comparisonId"],
         "crop": saved["crop"],
         "markets": saved["markets"],
+        "actualMarkets": saved.get("actualMarkets", []),
+        "demoMarkets": saved.get("demoMarkets", []),
         "bestMarket": saved["bestMarket"],
         "runnerUpMarket": saved["runnerUpMarket"],
         "decision": decision,

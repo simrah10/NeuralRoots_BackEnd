@@ -62,7 +62,13 @@ def test_crop_details_submission_and_mongodb_collections(client):
     res = test_client.post("/api/crops/details", json=SAMPLE_INPUT)
     assert res.status_code == 201
     body = res.get_json()["data"]
-    assert body["bestMarket"]["name"] == "Valley Agro Hub"
+    assert body["dataSourceInfo"]["mode"] == "demo_fallback"
+    assert body["dataSourceInfo"]["demoSource"] == "mapped_mandis"
+    assert len(body["markets"]) == 23
+    assert body["bestMarket"]["isDemoFallback"] is True
+    assert body["bestMarket"]["hasCoordinates"] is True
+    assert body["bestMarket"]["distanceKm"] is None
+    assert body["bestMarket"]["transportCost"] is None
     assert body["decision"]["action"] == "wait"
     comp_id = body["comparisonId"]
     assert isinstance(comp_id, str) and len(comp_id) == 24
@@ -80,7 +86,12 @@ def test_crop_details_submission_and_mongodb_collections(client):
 
     detail_res = test_client.get(f"/api/history/{comp_id}")
     assert detail_res.status_code == 200
-    assert len(detail_res.get_json()["data"]["entry"]["results"]) == 5
+    assert len(detail_res.get_json()["data"]["entry"]["results"]) == 23
+
+    # Verify explicit legacy_seed backward compatibility still works
+    legacy_res = test_client.post("/api/crops/details", json={**SAMPLE_INPUT, "demoSource": "legacy_seed"})
+    assert legacy_res.status_code == 201
+    assert legacy_res.get_json()["data"]["bestMarket"]["name"] == "Valley Agro Hub"
 
 
 def test_invalid_object_id_and_not_found_handling(client):
@@ -134,7 +145,7 @@ def test_market_compare_sorting_and_filtering(client):
 
     res = test_client.post(
         "/api/markets/compare",
-        json={"cropInput": SAMPLE_INPUT, "sortBy": "distanceKm", "marketType": "All"},
+        json={"cropInput": SAMPLE_INPUT, "sortBy": "distanceKm", "marketType": "All", "demoSource": "legacy_seed"},
     )
     assert res.status_code == 200
     markets = res.get_json()["data"]["markets"]
@@ -143,7 +154,7 @@ def test_market_compare_sorting_and_filtering(client):
 
     filtered = test_client.post(
         "/api/markets/compare",
-        json={"cropInput": SAMPLE_INPUT, "marketType": "Cooperative"},
+        json={"cropInput": SAMPLE_INPUT, "marketType": "Cooperative", "demoSource": "legacy_seed"},
     )
     assert filtered.status_code == 200
     assert len(filtered.get_json()["data"]["markets"]) == 1

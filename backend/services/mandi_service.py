@@ -12,6 +12,17 @@ from pymongo.errors import PyMongoError
 
 from database.db import DatabaseConnectionError, get_db
 from services.calculation_service import to_quintals
+from services.mandi_directory import (
+    DEMO_PRICE_DISCLAIMER,
+    PUBLISHED_MANDI_COORDINATES,
+    attach_published_coordinates,
+    compute_demo_cost_meta,
+    compute_deterministic_demo_price,
+    get_base_directory_entries,
+    make_mandi_id,
+    make_mandi_match_key,
+    normalize_mandi_key,
+)
 from services.mandi_import_service import (
     COLLECTION_NAME,
     DEFAULT_DATA_SOURCE,
@@ -203,8 +214,9 @@ def _serialize_mandi_doc(doc: dict[str, Any]) -> dict[str, Any]:
     freshness = build_freshness_info(doc.get("arrivalDate"))
     imported_at = doc.get("importedAt")
     updated_at = doc.get("updatedAt")
-    return {
+    return attach_published_coordinates({
         "id": str(doc.get("_id", doc.get("recordKey", ""))),
+        "marketId": make_mandi_id(doc.get("state") or "", doc.get("district") or "", doc.get("market") or ""),
         "state": doc.get("state"),
         "district": doc.get("district"),
         "market": doc.get("market"),
@@ -225,6 +237,10 @@ def _serialize_mandi_doc(doc: dict[str, Any]) -> dict[str, Any]:
         "dataSourceLabel": doc.get("dataSourceLabel") or DEFAULT_DATA_SOURCE_LABEL,
         "sourceFile": doc.get("sourceFile"),
         "isActualPrice": True,
+        "isDemoPrice": False,
+        "isDemoFallback": False,
+        "isDirectoryOnly": False,
+        "priceType": "actual",
         "isToday": freshness["isToday"],
         "isHistorical": freshness["isHistorical"],
         "ageDays": freshness["ageDays"],
@@ -232,7 +248,7 @@ def _serialize_mandi_doc(doc: dict[str, Any]) -> dict[str, Any]:
         "dataWarnings": doc.get("dataWarnings") or [],
         "importedAt": imported_at.isoformat() if isinstance(imported_at, datetime) else None,
         "updatedAt": updated_at.isoformat() if isinstance(updated_at, datetime) else None,
-    }
+    })
 
 
 def _build_crop_query(raw_crop: str) -> dict[str, Any]:
@@ -548,10 +564,16 @@ def get_mandi_locations(
                     markets_map[mk_key]["latestArrivalDate"] = ad
 
         districts_sorted = sorted(districts_map.values(), key=lambda x: (x["state"].lower(), x["district"].lower()))
-        markets_sorted = sorted(
-            markets_map.values(),
-            key=lambda x: (x["state"].lower(), x["district"].lower(), x["market"].lower()),
-        )
+        markets_sorted = [
+            attach_published_coordinates({
+                **m,
+                "marketId": make_mandi_id(m["state"], m["district"], m["market"]),
+            })
+            for m in sorted(
+                markets_map.values(),
+                key=lambda x: (x["state"].lower(), x["district"].lower(), x["market"].lower()),
+            )
+        ]
         return {
             "states": sorted(states_set, key=str.lower),
             "districts": districts_sorted,
@@ -1054,32 +1076,19 @@ def find_matching_mandi_markets(
             else:
                 continue
 
-            market_id = f"mandi-{re.sub(r'[^a-z0-9]+', '-', (primary['state'] + '-' + primary['district'] + '-' + primary['market']).lower()).strip('-')}"
+            market_id = make_mandi_id(primary["state"], primary["district"], primary["market"])
 
-            # Determine transparent distance estimate (overrideable by farmer)
+            # Never fabricate distance or transport when neither farmer nor verified origin coords provide it
             override_dist = per_market_distances.get(market_id) or per_market_distances.get(primary["market"])
             if override_dist is not None:
-                distance_km = max(0.0, float(override_dist))
+                distance_km: Optional[float] = max(0.0, float(override_dist))
                 distance_is_estimated = False
             elif (cost_params or {}).get("distanceKm") is not None:
                 distance_km = max(0.0, float(cost_params["distanceKm"]))
                 distance_is_estimated = False
-            elif _matches_token(primary.get("marketKey", ""), tokens):
-                distance_km = float(params["sameMarketDistanceKm"])
-                distance_is_estimated = True
-            elif _matches_token(primary.get("districtKey", ""), tokens) or (
-                district and normalize_key(district) in primary.get("districtKey", "")
-            ):
-                distance_km = float(params["sameDistrictDistanceKm"])
-                distance_is_estimated = True
-            elif _matches_token(primary.get("stateKey", ""), tokens) or (
-                state and normalize_key(state) in primary.get("stateKey", "")
-            ):
-                distance_km = float(params["sameStateDistanceKm"])
-                distance_is_estimated = True
             else:
-                distance_km = float(params["otherStateDistanceKm"])
-                distance_is_estimated = True
+                distance_km = None
+                distance_is_estimated = False
 
             freshness = build_freshness_info(latest_date)
             varieties_summary = [
@@ -1103,7 +1112,7 @@ def find_matching_mandi_markets(
             if len(latest_docs) > 1:
                 highlights.append(f"{len(latest_docs)} varieties/grades reported on {freshness['priceDateDisplay']}")
 
-            markets_out.append({
+            markets_out.append(attach_published_coordinates({
                 "id": market_id,
                 "name": primary["market"],
                 "location": f"{primary['district']}, {primary['state']}",
@@ -1124,8 +1133,8 @@ def find_matching_mandi_markets(
                 "unloadingPerQuintal": float(params["unloadingPerQuintal"]),
                 "marketFeeRate": float(params["marketFeeRate"]),
                 "otherCosts": float(params["otherCosts"]),
-                "demandLevel": "Reported",
-                "paymentSpeed": "Varies by mandi",
+                "demandLevel": None,
+                "paymentSpeed": None,
                 "highlights": highlights,
                 # Price facts (never fabricated)
                 "referenceModalPrice": ref_price,
@@ -1134,20 +1143,23 @@ def find_matching_mandi_markets(
                 "modalPrice": modal_price,
                 "priceUnit": PRICE_UNIT,
                 "priceBasis": price_basis,
+                "priceType": "actual",
                 "isModalFallback": is_modal_fallback,
                 "priceDate": latest_date,
                 "priceDateDisplay": freshness["priceDateDisplay"],
                 "isActualPrice": True,
+                "isDemoPrice": False,
                 "isDemoFallback": False,
+                "isDirectoryOnly": False,
                 "isToday": freshness["isToday"],
                 "isHistorical": freshness["isHistorical"],
                 "ageDays": freshness["ageDays"],
                 "priceFreshnessLabel": freshness["priceFreshnessLabel"],
                 "dataSource": primary.get("dataSource") or DEFAULT_DATA_SOURCE,
                 "dataSourceLabel": primary.get("dataSourceLabel") or DEFAULT_DATA_SOURCE_LABEL,
-                "costSource": "estimated_defaults" if not cost_params else "farmer_adjusted_estimates",
+                "costSource": "farmer_adjusted_estimates" if cost_params else "estimated_defaults_no_distance",
                 "dataWarnings": primary.get("dataWarnings") or [],
-            })
+            }))
 
         return {
             "matched": len(markets_out) > 0,
@@ -1180,16 +1192,21 @@ def calculate_mandi_market_breakdown(
     price_per_quintal = js_round(market_entry["referenceModalPrice"])
     gross_revenue = js_round(price_per_quintal * quantity_quintals)
 
+    raw_dist = market_entry.get("distanceKm")
+    has_distance = isinstance(raw_dist, (int, float)) and raw_dist > 0
     if cp.get("transportCost") is not None:
-        transport_cost = max(0, js_round(float(cp["transportCost"])))
-    else:
-        transport_cost = js_round(
+        transport_cost_val: Optional[int] = max(0, js_round(float(cp["transportCost"])))
+    elif has_distance:
+        transport_cost_val = js_round(
             market_entry["transportBaseFee"]
-            + market_entry["distanceKm"] * market_entry["transportPerKmPerQuintal"] * quantity_quintals
+            + float(raw_dist) * market_entry["transportPerKmPerQuintal"] * quantity_quintals
         )
+    else:
+        transport_cost_val = None
+    transport_cost_calc = transport_cost_val if transport_cost_val is not None else 0
 
     loading_per_q = float(cp.get("loadingPerQuintal", market_entry["loadingPerQuintal"]))
-    unloading_per_q = float(cp.get("unloadingPerQuintal", market_entry["unloadingPerQuintal"]))
+    unloading_per_q = float(cp.get("unloadingPerQuintal", market_entry.get("unloadingPerQuintal", 0)))
     loading_cost = max(0, js_round(loading_per_q * quantity_quintals))
     unloading_cost = max(0, js_round(unloading_per_q * quantity_quintals))
 
@@ -1202,10 +1219,11 @@ def calculate_mandi_market_breakdown(
         storage_per_day = crop_profile["storageCostPerQuintalPerDay"].get(storage_type, 0)
         storage_cost = max(0, js_round(storage_per_day * quantity_quintals * wait))
 
+    safe_dist = float(raw_dist) if has_distance else 0.0
     transit_spoilage_rate = (
-        min(0.04, market_entry["distanceKm"] * 0.00022)
+        min(0.04, safe_dist * 0.00022)
         if crop_profile["category"] in ("Vegetable", "Fruit")
-        else min(0.01, market_entry["distanceKm"] * 0.00004)
+        else min(0.01, safe_dist * 0.00004)
     )
     storage_spoilage_rate = crop_profile["dailySpoilageRate"].get(storage_type, 0.002) * wait
     combined_spoilage_pct = (transit_spoilage_rate + storage_spoilage_rate) * 100.0
@@ -1214,7 +1232,7 @@ def calculate_mandi_market_breakdown(
     other_costs = max(0, js_round(float(cp.get("otherCosts", market_entry.get("otherCosts", 0)) or 0)))
 
     total_expenses = (
-        transport_cost
+        transport_cost_calc
         + loading_cost
         + unloading_cost
         + market_fees
@@ -1231,7 +1249,7 @@ def calculate_mandi_market_breakdown(
         "pricePerKg": js_to_fixed(price_per_quintal / 100.0, 2),
         "quantityQuintals": quantity_quintals,
         "grossRevenue": gross_revenue,
-        "transportCost": transport_cost,
+        "transportCost": transport_cost_val,
         "loadingCost": loading_cost,
         "unloadingCost": unloading_cost,
         "marketFees": market_fees,
@@ -1265,11 +1283,475 @@ def compare_mandi_markets(
     ranked = [{**item, "netRank": idx + 1} for idx, item in enumerate(ranked_by_net)]
 
     if market_type and market_type != "All":
-        ranked = [m for m in ranked if m["type"] == market_type]
+        ranked = [m for m in ranked if m.get("type") == market_type]
 
     if sort_by == "distanceKm":
-        ranked = sorted(ranked, key=lambda x: x["distanceKm"])
+        ranked = sorted(
+            ranked,
+            key=lambda x: (
+                0 if isinstance(x.get("distanceKm"), (int, float)) and x["distanceKm"] > 0 else 1,
+                float(x["distanceKm"]) if isinstance(x.get("distanceKm"), (int, float)) and x["distanceKm"] > 0 else float("inf"),
+            ),
+        )
     elif sort_by == "pricePerQuintal":
         ranked = sorted(ranked, key=lambda x: x["pricePerQuintal"], reverse=True)
 
     return ranked
+
+
+def build_mapped_demo_markets(
+    crop: dict[str, Any],
+    crop_input: dict[str, Any],
+    excluded_match_keys: Optional[set[str]] = None,
+    wait_days: float = 0,
+    cost_params: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Build deterministic demo fallback records for the 23 verified coordinate-backed mandis.
+
+    NEVER overwrites an actual AGMARKNET market in excluded_match_keys.
+    NEVER fabricates distances or transport costs.
+    """
+    excluded = excluded_match_keys or set()
+    ref_price = crop.get("referencePricePerQuintal")
+    typical_range = crop.get("typicalRange")
+    crop_id = crop.get("id") or crop_input.get("cropId")
+    crop_name = crop.get("name") or crop_id
+    out: list[dict[str, Any]] = []
+
+    for entry in PUBLISHED_MANDI_COORDINATES:
+        mkey = make_mandi_match_key(entry["state"], entry["district"], entry["market"])
+        if mkey in excluded:
+            continue
+        demo_price = compute_deterministic_demo_price(entry, crop_id, ref_price, typical_range)
+        loading_per_q, fee_rate = compute_demo_cost_meta(entry)
+        st_slug = "ts" if entry["state"] == "Telangana" else "ap"
+        slug = normalize_mandi_key(entry["market"]).replace(" ", "-")
+        raw_entry = {
+            "id": f"demo-{st_slug}-{slug}",
+            "name": entry["market"],
+            "market": entry["market"],
+            "district": entry["district"],
+            "state": entry["state"],
+            "location": f"{entry['district']}, {entry['state']}",
+            "type": "Regional APMC" if entry["market"].lower().endswith("apmc") else None,
+            "commodity": crop_name,
+            "commodityNormalized": crop_name,
+            "distanceKm": None,
+            "distanceIsEstimated": False,
+            "transportPerKmPerQuintal": 0.0,
+            "transportBaseFee": 0.0,
+            "loadingPerQuintal": loading_per_q,
+            "unloadingPerQuintal": 0.0,
+            "marketFeeRate": fee_rate,
+            "otherCosts": 0.0,
+            "demandLevel": None,
+            "paymentSpeed": None,
+            "highlights": [],
+            "referenceModalPrice": float(demo_price),
+            "minPrice": None,
+            "maxPrice": None,
+            "modalPrice": None,
+            "priceUnit": PRICE_UNIT,
+            "priceBasis": "deterministic_demo",
+            "priceType": "demo",
+            "isModalFallback": False,
+            "isActualPrice": False,
+            "isDemoPrice": True,
+            "isDemoFallback": True,
+            "isMappedDemo": True,
+            "isDirectoryOnly": False,
+            "priceDate": None,
+            "priceDateDisplay": None,
+            "isToday": False,
+            "isHistorical": False,
+            "priceFreshnessLabel": DEMO_PRICE_DISCLAIMER,
+            "dataSource": "demo_deterministic",
+            "dataSourceLabel": "Deterministic Demo Fallback",
+            "costSource": "demo_estimates_no_distance",
+            "latitude": entry["latitude"],
+            "longitude": entry["longitude"],
+            "coordinateSource": entry["coordinateSource"],
+            "coordinateSourceUrl": entry["coordinateSourceUrl"],
+            "coordinateProvenance": entry["coordinateProvenance"],
+            "hasCoordinates": True,
+        }
+        out.append(calculate_mandi_market_breakdown(raw_entry, crop, crop_input, wait_days=wait_days, cost_params=cost_params))
+
+    out.sort(key=lambda x: x["netProceeds"], reverse=True)
+    return [{**item, "netRank": idx + 1} for idx, item in enumerate(out)]
+
+
+def get_unified_mandi_directory(
+    state: Optional[str] = None,
+    district: Optional[str] = None,
+    crop: Optional[str] = None,
+    include_unmapped: bool = True,
+    db=None,
+) -> dict[str, Any]:
+    """Return unified directory merging the 23 verified mapped yards, 9 unmapped AP yards, and DB records."""
+    try:
+        target_db = db if db is not None else get_db()
+        col = target_db[COLLECTION_NAME]
+        meta = get_mandi_dataset_metadata(db=target_db)
+
+        clauses: list[dict[str, Any]] = []
+        if crop:
+            crop_q = _build_crop_query(crop)
+            if crop_q:
+                clauses.append(crop_q)
+        if state:
+            sf = _build_text_filter("stateKey", state)
+            if sf:
+                clauses.append(sf)
+        if district:
+            df_q = _build_text_filter("districtKey", district)
+            if df_q:
+                clauses.append(df_q)
+
+        query: dict[str, Any] = {"$and": clauses} if clauses else {}
+        price_docs = list(col.find(query).sort([("arrivalDate", DESCENDING), ("updatedAt", DESCENDING)]))
+
+        by_mandi: dict[str, list[dict[str, Any]]] = {}
+        for d in price_docs:
+            key = make_mandi_match_key(d.get("state"), d.get("district"), d.get("market"))
+            by_mandi.setdefault(key, []).append(d)
+
+        base_entries = get_base_directory_entries(state=state, district=district)
+        result_map: dict[str, dict[str, Any]] = {}
+
+        for entry in base_entries:
+            key = entry["mandiKey"]
+            result_map[key] = {
+                **entry,
+                "marketId": make_mandi_id(entry["state"], entry["district"], entry["market"]),
+                "commodity": None,
+                "commodityNormalized": None,
+                "variety": None,
+                "grade": None,
+                "minPrice": None,
+                "maxPrice": None,
+                "modalPrice": None,
+                "pricePerQuintal": None,
+                "priceUnit": PRICE_UNIT,
+                "priceDate": None,
+                "priceDateDisplay": None,
+                "distanceKm": None,
+                "isToday": False,
+                "isHistorical": False,
+                "priceFreshnessLabel": "Directory entry — no actual price reported for this selection",
+                "dataSource": "directory",
+                "dataSourceLabel": "Verified Mandi Directory",
+                "availableCommodities": [],
+                "priceRecordCount": 0,
+                "priceType": "directory",
+                "isDemoPrice": False,
+            }
+
+        for key, docs in by_mandi.items():
+            latest_date = max(d["arrivalDate"] for d in docs if d.get("arrivalDate"))
+            latest_docs = [d for d in docs if d.get("arrivalDate") == latest_date]
+            primary = _pick_primary_variety_record(latest_docs, quality_grade="B")
+            freshness = build_freshness_info(latest_date)
+            comms = sorted({d.get("commodityNormalized") or d.get("commodity") for d in docs if d.get("commodity")})
+            modal = primary.get("modalPrice")
+            min_p = primary.get("minPrice")
+            max_p = primary.get("maxPrice")
+            ref_price = modal if isinstance(modal, (int, float)) and modal > 0 else (min_p if isinstance(min_p, (int, float)) and min_p > 0 else max_p)
+
+            base = result_map.get(key)
+            base_id = base["id"] if base else make_mandi_id(primary["state"], primary["district"], primary["market"])
+            enriched = attach_published_coordinates({
+                "id": base_id,
+                "marketId": make_mandi_id(primary["state"], primary["district"], primary["market"]),
+                "mandiKey": key,
+                "name": primary["market"],
+                "market": primary["market"],
+                "district": primary["district"],
+                "state": primary["state"],
+                "location": f"{primary['district']}, {primary['state']}",
+                "type": "Regional APMC" if "apmc" in primary["market"].lower() else (base.get("type") if base else "Mandi Market"),
+                "inAgmarknetDirectory": True,
+                "commodity": primary.get("commodity"),
+                "commodityNormalized": primary.get("commodityNormalized"),
+                "variety": primary.get("variety"),
+                "grade": primary.get("grade"),
+                "minPrice": min_p,
+                "maxPrice": max_p,
+                "modalPrice": modal,
+                "pricePerQuintal": ref_price,
+                "priceUnit": PRICE_UNIT,
+                "priceDate": latest_date,
+                "priceDateDisplay": freshness["priceDateDisplay"],
+                "distanceKm": None,
+                "isActualPrice": True,
+                "isDemoPrice": False,
+                "isDemoFallback": False,
+                "isDirectoryOnly": False,
+                "priceType": "actual",
+                "isToday": freshness["isToday"],
+                "isHistorical": freshness["isHistorical"],
+                "ageDays": freshness["ageDays"],
+                "priceFreshnessLabel": freshness["priceFreshnessLabel"],
+                "dataSource": primary.get("dataSource") or DEFAULT_DATA_SOURCE,
+                "dataSourceLabel": primary.get("dataSourceLabel") or DEFAULT_DATA_SOURCE_LABEL,
+                "availableCommodities": comms,
+                "priceRecordCount": len(docs),
+            })
+            result_map[key] = enriched
+
+        all_states_set: set[str] = set()
+        state_districts: dict[str, set[str]] = {}
+        for entry in get_base_directory_entries():
+            all_states_set.add(entry["state"])
+            state_districts.setdefault(entry["state"], set()).add(entry["district"])
+        for d in col.find({}, {"state": 1, "district": 1}):
+            if d.get("state"):
+                all_states_set.add(d["state"])
+                if d.get("district"):
+                    state_districts.setdefault(d["state"], set()).add(d["district"])
+
+        markets_all = list(result_map.values())
+        if not include_unmapped:
+            markets_all = [m for m in markets_all if m.get("hasCoordinates")]
+
+        markets_all.sort(
+            key=lambda m: (
+                0 if m.get("isActualPrice") else 1,
+                0 if m.get("hasCoordinates") else 1,
+                str(m.get("state") or "").lower(),
+                str(m.get("district") or "").lower(),
+                str(m.get("market") or "").lower(),
+            )
+        )
+
+        mapped_count = sum(1 for m in markets_all if m.get("hasCoordinates"))
+        unmapped_count = len(markets_all) - mapped_count
+        actual_count = sum(1 for m in markets_all if m.get("isActualPrice"))
+        directory_only_count = len(markets_all) - actual_count
+
+        return {
+            "markets": markets_all,
+            "states": sorted(all_states_set, key=str.lower),
+            "districtsByState": {st: sorted(dts, key=str.lower) for st, dts in sorted(state_districts.items())},
+            "counts": {
+                "total": len(markets_all),
+                "mapped": mapped_count,
+                "unmapped": unmapped_count,
+                "actualPriceBacked": actual_count,
+                "directoryOnly": directory_only_count,
+            },
+            "metadata": meta,
+        }
+    except PyMongoError as exc:
+        logger.error("MongoDB error in get_unified_mandi_directory: %s", type(exc).__name__)
+        raise DatabaseConnectionError() from exc
+
+
+def get_mandi_market_detail(
+    market_id: str,
+    crop: Optional[str] = None,
+    db=None,
+) -> Optional[dict[str, Any]]:
+    """Return full details for a single mandi by id, marketId, or normalized market name."""
+    probe = clean_text(market_id)
+    if not probe:
+        raise ValueError("Market ID is required.")
+    probe_lower = probe.lower()
+    probe_norm = normalize_mandi_key(probe)
+
+    directory = get_unified_mandi_directory(include_unmapped=True, db=db)
+    matched = None
+    for m in directory["markets"]:
+        if (
+            str(m.get("id") or "").lower() == probe_lower
+            or str(m.get("marketId") or "").lower() == probe_lower
+            or normalize_mandi_key(m.get("market")) == probe_norm
+        ):
+            matched = m
+            break
+
+    if not matched:
+        return None
+
+    try:
+        target_db = db if db is not None else get_db()
+        clauses: list[dict[str, Any]] = [
+            {"stateKey": normalize_key(matched["state"])},
+            {"districtKey": normalize_key(matched["district"])},
+            {"marketKey": normalize_key(matched["market"])},
+        ]
+        if crop:
+            crop_q = _build_crop_query(crop)
+            if crop_q:
+                clauses.append(crop_q)
+        docs = list(
+            target_db[COLLECTION_NAME]
+            .find({"$and": clauses})
+            .sort([("arrivalDate", DESCENDING), ("commodityNormalized", ASCENDING)])
+        )
+        prices = [_serialize_mandi_doc(d) for d in docs]
+        return {
+            "market": matched,
+            "prices": prices,
+            "priceCount": len(prices),
+            "metadata": directory["metadata"],
+        }
+    except PyMongoError as exc:
+        logger.error("MongoDB error in get_mandi_market_detail: %s", type(exc).__name__)
+        raise DatabaseConnectionError() from exc
+
+
+def get_mandi_price_history(
+    crop: str,
+    state: Optional[str] = None,
+    district: Optional[str] = None,
+    market: Optional[str] = None,
+    variety: Optional[str] = None,
+    grade: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    db=None,
+) -> dict[str, Any]:
+    """Return ONLY actual historical price series from MongoDB (never manufactures history)."""
+    if not clean_text(crop):
+        raise ValueError("Query parameter 'crop' (or 'commodity'/'cropId') is required.")
+
+    clauses: list[dict[str, Any]] = [_build_crop_query(crop)]
+    for field_key, raw_val in (
+        ("stateKey", state),
+        ("districtKey", district),
+        ("marketKey", market),
+        ("varietyKey", variety),
+        ("gradeKey", grade),
+    ):
+        f = _build_text_filter(field_key, raw_val)
+        if f:
+            clauses.append(f)
+
+    date_range: dict[str, str] = {}
+    if date_from:
+        parsed_from = parse_arrival_date(date_from)
+        if not parsed_from:
+            raise ValueError(f"Invalid dateFrom format '{date_from}'. Use YYYY-MM-DD or DD/MM/YYYY.")
+        date_range["$gte"] = parsed_from[0]
+    if date_to:
+        parsed_to = parse_arrival_date(date_to)
+        if not parsed_to:
+            raise ValueError(f"Invalid dateTo format '{date_to}'. Use YYYY-MM-DD or DD/MM/YYYY.")
+        date_range["$lte"] = parsed_to[0]
+    if date_range:
+        clauses.append({"arrivalDate": date_range})
+
+    try:
+        target_db = db if db is not None else get_db()
+        docs = list(
+            target_db[COLLECTION_NAME]
+            .find({"$and": clauses})
+            .sort([("arrivalDate", ASCENDING), ("market", ASCENDING)])
+        )
+        meta = get_mandi_dataset_metadata(db=target_db)
+
+        by_date: dict[str, dict[str, Any]] = {}
+        for d in docs:
+            ad = d.get("arrivalDate")
+            if not ad:
+                continue
+            bucket = by_date.setdefault(ad, {"modals": [], "mins": [], "maxs": [], "count": 0, "markets": set()})
+            bucket["count"] += 1
+            if d.get("market"):
+                bucket["markets"].add(d["market"])
+            if isinstance(d.get("modalPrice"), (int, float)) and d["modalPrice"] > 0:
+                bucket["modals"].append(float(d["modalPrice"]))
+            if isinstance(d.get("minPrice"), (int, float)) and d["minPrice"] > 0:
+                bucket["mins"].append(float(d["minPrice"]))
+            if isinstance(d.get("maxPrice"), (int, float)) and d["maxPrice"] > 0:
+                bucket["maxs"].append(float(d["maxPrice"]))
+
+        series: list[dict[str, Any]] = []
+        for ad in sorted(by_date.keys()):
+            b = by_date[ad]
+            if not b["modals"] and not b["mins"] and not b["maxs"]:
+                continue
+            avg_modal = round(sum(b["modals"]) / len(b["modals"]), 2) if b["modals"] else None
+            series.append({
+                "date": ad,
+                "day": format_date_display(ad),
+                "price": avg_modal if avg_modal is not None else (min(b["mins"]) if b["mins"] else max(b["maxs"])),
+                "modalPrice": avg_modal,
+                "minPrice": min(b["mins"]) if b["mins"] else None,
+                "maxPrice": max(b["maxs"]) if b["maxs"] else None,
+                "recordCount": b["count"],
+                "marketCount": len(b["markets"]),
+                "type": "agmarknet_actual",
+            })
+
+        distinct_dates = len(series)
+        has_history = distinct_dates >= 2
+        if distinct_dates == 0:
+            msg = "No actual AGMARKNET historical price records matched these filters."
+        elif distinct_dates == 1:
+            msg = (
+                f"Only a single arrival date ({series[0]['day']}) exists in the imported dataset. "
+                "More arrival dates are required to display a historical trend chart."
+            )
+        else:
+            msg = f"Showing {distinct_dates} actual arrival dates from AGMARKNET records."
+
+        return {
+            "crop": clean_text(crop),
+            "series": series,
+            "distinctDates": distinct_dates,
+            "hasHistory": has_history,
+            "totalRecords": len(docs),
+            "priceUnit": PRICE_UNIT,
+            "dataSource": meta["dataSource"],
+            "dataSourceLabel": meta["dataSourceLabel"],
+            "isActualData": True,
+            "message": msg,
+            "metadata": meta,
+        }
+    except PyMongoError as exc:
+        logger.error("MongoDB error in get_mandi_price_history: %s", type(exc).__name__)
+        raise DatabaseConnectionError() from exc
+
+
+def get_dashboard_summary(db=None) -> dict[str, Any]:
+    """Return real MongoDB counts and mandi dataset stats, honestly flagging unavailable live stats."""
+    try:
+        target_db = db if db is not None else get_db()
+        mandi_summary = get_mandi_summary(db=target_db)
+        directory = get_unified_mandi_directory(include_unmapped=True, db=target_db)
+        reference_crops = target_db["crops"].count_documents({"recordType": "reference"})
+        submissions = target_db["crops"].count_documents({"recordType": "submission"})
+        comparisons = target_db["comparison_history"].count_documents({})
+        recommendations = target_db["recommendations"].count_documents({})
+        simulations = target_db["simulations"].count_documents({})
+        chat_messages = target_db["chat_history"].count_documents({})
+        interview_sessions = target_db["crop_interview_sessions"].count_documents({})
+
+        return {
+            "mandiSummary": mandi_summary,
+            "directoryCounts": directory["counts"],
+            "databaseCounts": {
+                "referenceCrops": int(reference_crops),
+                "mandiCommodities": int(mandi_summary.get("totalCommodities", 0)),
+                "farmerSubmissions": int(submissions),
+                "savedComparisons": int(comparisons),
+                "savedRecommendations": int(recommendations),
+                "savedSimulations": int(simulations),
+                "chatMessages": int(chat_messages),
+                "interviewSessions": int(interview_sessions),
+            },
+            "unavailableStats": {
+                "liveArrivals": None,
+                "liveIntradayTicker": None,
+                "weatherForecast": None,
+            },
+            "unavailableReason": (
+                "Live intraday arrivals, real-time ticker feeds, and weather forecasts are not connected. "
+                "Mandi counts reflect the imported AGMARKNET CSV dataset."
+            ),
+        }
+    except PyMongoError as exc:
+        logger.error("MongoDB error in get_dashboard_summary: %s", type(exc).__name__)
+        raise DatabaseConnectionError() from exc
